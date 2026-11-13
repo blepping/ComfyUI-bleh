@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from abc import ABCMeta, abstractmethod
+from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, Self
 
 import torch
 
-from .utils import get_eps
+from .utils import get_eps, strip_components
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -37,7 +38,7 @@ class Hypercomplex(metaclass=ABCMeta):
     def clone(self) -> Self: ...
 
     @abstractmethod
-    def extract(self, **kwargs: Any) -> torch.Tensor: ...
+    def extract(self) -> torch.Tensor: ...
 
     @abstractmethod
     def promote(self, tensor: torch.Tensor, *, move_dim: bool = True) -> Self: ...
@@ -295,7 +296,7 @@ class CayleyDicksonHypercomplex(Hypercomplex):
             active[..., i % size] += overflow[..., i]
         return active
 
-    def extract(self, **_kwargs: Any) -> torch.Tensor:
+    def extract(self) -> torch.Tensor:
         tensor = self._maybe_fold_embedded()
         return (
             tensor
@@ -397,17 +398,6 @@ class CayleyDicksonHypercomplex(Hypercomplex):
         imag_dir = torch.where(use_fallback, fallback_dir, normal_dir)
 
         return real, raw_imag_norm, imag_dir
-
-    #
-    #     def hyper_decompose(
-    #         self,
-    #         x: torch.Tensor | Self | None = None,
-    #     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    #         x = self._get_tensor(x)
-    #         real, imag = x[..., :1], x[..., 1:]
-    #         imag_norm = torch.linalg.norm(imag, dim=-1, keepdim=True).clamp_min_(self.eps)
-    #         imag_dir = imag / imag_norm
-    #         return real, imag_norm, imag_dir
 
     def mean(self, dim: tuple[int, ...] | int | None = None) -> torch.Tensor:
         if dim is None:
@@ -544,321 +534,57 @@ class CayleyDicksonHypercomplex(Hypercomplex):
         return self.clone(-self.tensor)
 
 
-class CliffordHypercomplex(Hypercomplex):
-    #     Clifford / Geometric Algebra Cl(D, 0) element for tensor dimensions.
-    #
-    #     Represents a multivector in a reduced, factorized O(D) representation:
-    #         X = scalar + vector + bivector_magnitude * (blade_u ^ blade_v)
-    #
-    #     - Grade 0: scalar (shape [..., 1])
-    #     - Grade 1: vector (shape [..., D])
-    #     - Grade 2: simple bivector / 2-blade stored as orthonormal pair (u, v)
-    #                and magnitude beta (shape [..., 1]).
-
-    def __init__(
-        self,
-        tensor: torch.Tensor,
-        *,
-        target_dim: int = -1,
-        move_dim: bool = True,
-        split_sign: bool = False,
-        eps: float | None = None,
-    ):
-        self.is_rotor = False
-        self.split_sign = split_sign
-        if target_dim < 0:
-            target_dim = tensor.ndim + target_dim
-        if eps is None:
-            eps = get_eps(eps=eps, ref=tensor)
-        self.eps = eps
-        self.target_dim = target_dim
-        v = (
-            tensor
-            if target_dim == tensor.ndim - 1 or not move_dim
-            else tensor.movedim(target_dim, -1)
-        )
-        self.vector = v
-        self.scalar = v.new_zeros((*v.shape[:-1], 1))
-        self.bivector_val = torch.zeros_like(self.scalar)
-        self.blade_u = None
-        self.blade_v = None
-
-    def promote(self, tensor: torch.Tensor, *, move_dim: bool = True) -> Self:
-        if self.is_rotor:
-            raise ValueError("Can't promote from a rotor")
-        tshp, shp = tensor.shape, self.vector.shape
-        td = self.target_dim
-        if (
-            tensor.ndim != self.vector_tensor.ndim
-            or (not move_dim and tshp != shp)
-            or (
-                move_dim
-                and (
-                    tshp[:td] != shp[:td]
-                    or tshp[td] != shp[-1]
-                    or tshp[td + 1 :] != shp[td:-1]
-                )
-            )
-        ):
-            raise ValueError("Incompatible shape for promotion")
-        return self.__class__(
-            tensor,
-            target_dim=self.target_dim,
-            move_dim=move_dim,
-            eps=self.eps,
-            split_sign=self.split_sign,
-        )
-
-    @classmethod
-    def _build(
-        cls,
-        *,
-        scalar: torch.Tensor,
-        vector: torch.Tensor,
-        bivector_val: torch.Tensor,
-        is_rotor: bool,
-        split_sign: bool,
-        target_dim: int,
-        eps: float,
-        blade_u: torch.Tensor | None = None,
-        blade_v: torch.Tensor | None = None,
-    ) -> Self:
-        obj = cls.__new__(cls)
-        obj.scalar = scalar
-        obj.vector = vector
-        obj.bivector_val = bivector_val
-        obj.blade_u = blade_u
-        obj.blade_v = blade_v
-        obj.is_rotor = is_rotor
-        obj.split_sign = split_sign
-        obj.target_dim = target_dim
-        obj.eps = eps
-        return obj
-
-    def _build_from_ref(
-        self,
-        *,
-        scalar: torch.Tensor | None = None,
-        vector: torch.Tensor | None = None,
-        bivector_val: torch.Tensor | None = None,
-        is_rotor: bool | None = None,
-        blade_u: torch.Tensor | None = None,
-        blade_v: torch.Tensor | None = None,
-    ) -> Self:
-        return self._build(
-            scalar=torch.zeros_like(self.scalar) if scalar is None else scalar,
-            vector=torch.zeros_like(self.vector) if vector is None else vector,
-            bivector_val=torch.zeros_like(self.bivector_val)
-            if bivector_val is None
-            else bivector_val,
-            is_rotor=self.is_rotor if is_rotor is None else is_rotor,
-            eps=self.eps,
-            target_dim=self.target_dim,
-            split_sign=self.split_sign,
-            blade_u=blade_u,
-            blade_v=blade_v,
-        )
+class CliffordVector(NamedTuple):
+    vector: torch.Tensor
+    eps: float = 1e-06
+    split_sign: bool = False
 
     @property
-    def string_type(self):
-        return "rotor" if self.is_rotor else "vector"
+    def is_rotor(self) -> bool:
+        return False
 
     @property
-    def dim(self) -> int:
-        if self.vector is not None:
-            return self.vector.shape[-1]
-        if self.blade_u is not None:
-            return self.blade_u.shape[-1]
-        return 0
+    def shape(self) -> torch.Size:
+        return self.vector.shape
 
     @property
-    def vector_tensor(self) -> torch.Tensor:
-        if self.is_rotor:
-            raise RuntimeError("Can't get tensor (vector) for a rotor")
-        return self.vector
-
-    def extract(self, *, fold_scalar: bool = True, **_kwargs: Any) -> torch.Tensor:
-        # Extract the Grade-1 vector back to the original tensor dimension layout.
-        if self.is_rotor:
-            raise RuntimeError("Can't extract a rotor")
-        v = self.vector
-        if fold_scalar:
-            v = v + self.scalar
-        return v if self.target_dim == v.ndim - 1 else v.movedim(-1, self.target_dim)
+    def ndim(self) -> torch.Size:
+        return self.vector.ndim
 
     def clone(self) -> Self:
-        return self._build_from_ref(
-            scalar=self.scalar.clone(),
-            vector=self.vector.clone(),
-            bivector_val=self.bivector_val.clone(),
-            blade_u=None if self.blade_u is None else self.blade_u.clone(),
-            blade_v=None if self.blade_v is None else self.blade_v.clone(),
-        )
+        return self._replace(vector=self.vector.clone())
 
     def to(self, *args: Any, **kwargs: Any) -> Self:
-        return self._build_from_ref(
-            scalar=self.scalar.to(*args, **kwargs),
-            vector=self.vector.to(*args, **kwargs),
-            bivector_val=self.bivector_val.to(*args, **kwargs),
-            blade_u=None if self.blade_u is None else self.blade_u.to(*args, **kwargs),
-            blade_v=None if self.blade_v is None else self.blade_v.to(*args, **kwargs),
-        )
-
-    # -------------------------------------------------------------------------
-    # Algebraic Norms and Inversion
-    # -------------------------------------------------------------------------
+        return self._replace(vector=self.vector.to(*args, **kwargs))
 
     def norm_squared(self) -> torch.Tensor:
-        # Calculates the squared magnitude: ||s||^2 + ||v||^2 + ||B||^2.
-        total = self.scalar.square()
-        total += self.vector.square().sum(dim=-1, keepdim=True)
-        if not (self.is_rotor and self.split_sign):
-            return total.add_(self.bivector_val.square()).clamp_min_(self.eps)
-        diff = total - self.bivector_val.square()
-        return diff.abs().clamp_min_(self.eps).mul_(diff.sign_())
-
-    def norm(self) -> torch.Tensor:
-        result = self.norm_squared()
-        return (result.abs_() if self.split_sign else result).sqrt_()
+        norm = (self.vector**2).sum(dim=-1, keepdim=True)
+        return norm.clamp_min_(self.eps)
 
     def reverse(self) -> Self:
-        # Clifford Reversion (~X).
-        # Reverses the order of vector factors:
-        # - Scalars (Grade 0) are unchanged: ~s = s
-        # - Vectors (Grade 1) are unchanged: ~v = v
-        # - Bivectors (Grade 2) flip sign: ~(u ^ v) = (v ^ u) = -(u ^ v)
-        return self._build_from_ref(
-            scalar=self.scalar.clone(),
-            vector=self.vector.clone(),
-            bivector_val=-self.bivector_val,
-            blade_u=self.blade_u,
-            blade_v=self.blade_v,
-        )
-
-    def inverse(self) -> Self:
-        # Multiplicative inverse: X^-1 = ~X / ||X||^2.
-        n2 = self.norm_squared()
-        return self._build_from_ref(
-            scalar=self.scalar / n2,
-            vector=self.vector / n2,
-            bivector_val=self.bivector_val.neg().div_(n2),
-            blade_u=self.blade_u,
-            blade_v=self.blade_v,
-        )
+        return self
 
     def __invert__(self) -> Self:
-        return self.inverse()
+        n2 = self.norm_squared()
+        return self._replace(vector=self.vector / n2)
 
-    # -------------------------------------------------------------------------
-    # Geometric Product & Arithmetic
-    # -------------------------------------------------------------------------
+    def __add__(self, other: Self | torch.Tensor | float) -> Self:
+        if isinstance(other, self.__class__):
+            other = other.vector
+        return self._replace(vector=self.vector + other)
 
-    def get_scalar_value(self, other: Any) -> float | torch.Tensor | None:  # noqa: PLR0911
-        if isinstance(other, (float, int)):
-            return float(other)
-        if not isinstance(other, torch.Tensor):
-            return None
-        if other.ndim > self.vector.ndim:
-            errstr = f"Input tensor value with shape {other.shape} (ndim={other.ndim}) cannot be used for operations with self shape {self.vector.shape} (ndim={self.vector.ndim})"
-            raise ValueError(errstr)
-        if other.ndim == 0 or other.numel() == 1:
-            return other.reshape(())
+    def __sub__(self, other: Self | torch.Tensor | float) -> Self:
+        if isinstance(other, self.__class__):
+            other = other.vector
+        return self._replace(vector=self.vector - other)
 
-        if other.shape[:-1] == self.vector.shape[:-1] and other.shape[-1] == 1:
-            return other
-
-        if other.ndim > self.target_dim and other.shape[self.target_dim] == 1:
-            if self.target_dim != other.ndim - 1:
-                other = other.movedim(self.target_dim, -1)
-        elif other.shape[-1] != 1:
-            return None
-        if other.ndim == self.vector.ndim:
-            return other
-        return other.reshape((*other.shape, *(1,) * (self.vector.ndim - other.ndim)))
-
-    def _add_sub(
-        self,
-        other: torch.Tensor | Self | float,
-        *,
-        subtract: bool = False,
-    ) -> Self:
-        sval = self.get_scalar_value(other)
-        if sval is not None:
-            return self._build_from_ref(
-                scalar=self.scalar - sval if subtract else self.scalar + sval,
-                vector=self.vector.clone(),
-                bivector_val=self.bivector_val.clone(),
-                blade_u=self.blade_u,
-                blade_v=self.blade_v,
-            )
-        opname = "subtract" if subtract else "add"
-        if isinstance(other, torch.Tensor):
-            if self.is_rotor:
-                errstr = f"Cannot {opname} a vector with a rotor"
-                raise TypeError(errstr)
-            other = self.__class__(other, target_dim=self.target_dim, eps=self.eps)
-        elif self.is_rotor != other.is_rotor:
-            errstr = f"Cannot {opname} a {other.string_type} with a {self.string_type}."
-            raise TypeError(errstr)
-
-        if subtract:
-            new_scalar = self.scalar - other.scalar
-            new_vector = self.vector - other.vector
-            new_bv_val = self.bivector_val - other.bivector_val
-        else:
-            new_scalar = self.scalar + other.scalar
-            new_vector = self.vector + other.vector
-            new_bv_val = self.bivector_val + other.bivector_val
-        return self._build_from_ref(
-            scalar=new_scalar,
-            vector=new_vector,
-            bivector_val=new_bv_val,
-            blade_u=self.blade_u if self.blade_u is not None else other.blade_u,
-            blade_v=self.blade_v if self.blade_v is not None else other.blade_v,
-        )
-
-    def __add__(self, other: torch.Tensor | Self | float) -> Self:
-        return self._add_sub(other)
-
-    def __sub__(self, other: torch.Tensor | Self | float) -> Self:
-        return self._add_sub(other, subtract=True)
-
-    def __neg__(self) -> Self:
-        return self._build_from_ref(
-            scalar=-self.scalar,
-            vector=-self.vector,
-            bivector_val=-self.bivector_val,
-            blade_u=self.blade_u,
-            blade_v=self.blade_v,
-        )
-
-    # Projects out orthonormal components from the base.
-    def _strip_components(
-        self,
-        base: torch.Tensor,
-        *args: torch.Tensor,
-        return_sums: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
-        sums = []
-        perp = None
-        for component in args:
-            dot = (base * component).sum(dim=-1, keepdim=True)
-            if return_sums:
-                sums.append(dot)
-            if perp is None:
-                perp = component * (dot.neg() if return_sums else dot.neg_())
-            else:
-                perp -= component * dot
-        perp = perp.add_(base) if perp is not None else base
-        return (perp, sums) if return_sums else perp
-
-    def _multiply_vvr(self, other: Self) -> Self:
+    def _multiply_vvr(self, other: CliffordVector) -> CliffordRotor:
         a, b = self.vector, other.vector
 
         norm_a = torch.linalg.norm(a, dim=-1, keepdim=True).clamp_min_(self.eps)
         u = a / norm_a
 
-        v_perp = self._strip_components(b, u, return_sums=False)
+        v_perp = strip_components(b, u, return_sums=False, dim=-1)
         norm_v = torch.linalg.norm(v_perp, dim=-1, keepdim=True)
 
         # --- ANTIPODAL SAFETY GUARD ---
@@ -888,15 +614,16 @@ class CliffordHypercomplex(Hypercomplex):
         scalar = (a * b).sum(dim=-1, keepdim=True)
         bivector_val = norm_a * norm_v
 
-        return self._build_from_ref(
+        return CliffordRotor(
             scalar=scalar,
             bivector_val=bivector_val,
             blade_u=u,
             blade_v=v,
-            is_rotor=True,
+            eps=self.eps,
+            split_sign=self.split_sign,
         )
 
-    def _multiply_vrv(self, other: Self) -> Self:
+    def _multiply_vrv(self, other: CliffordRotor) -> Self:
         # VECTOR * ROTOR -> VECTOR
         a = self.vector
         s = other.scalar
@@ -904,10 +631,7 @@ class CliffordHypercomplex(Hypercomplex):
         u, v = other.blade_u, other.blade_v
 
         if u is None or v is None:
-            return self._build_from_ref(
-                vector=a * s,
-                is_rotor=False,
-            )
+            return self._replace(vector=a * s)
 
         # Magnitude of the rotor: r = sqrt(s^2 + beta^2)
         r2 = (
@@ -917,39 +641,205 @@ class CliffordHypercomplex(Hypercomplex):
         )
         r = r2.abs().sqrt().clamp_min(self.eps)
 
-        a_perp, (a_u, a_v) = self._strip_components(a, u, v, return_sums=True)
+        a_perp, (a_u, a_v) = strip_components(a, u, v, return_sums=True, dim=-1)
         rot_u = s * a_u
         rot_u = (rot_u.add_ if self.split_sign else rot_u.sub_)(beta * a_v)
         rot_v = (s * a_v).add_(beta * a_u)
 
         # a_perp is scaled by the rotor's magnitude r so the entire vector scales uniformly!
         vec_out = (u * rot_u).add_(v * rot_v).add_(a_perp * r)
-        return self._build_from_ref(vector=vec_out, is_rotor=False)
+        return self._replace(vector=vec_out)
 
-    def _multiply_rvv(self, other: Self) -> Self:
+    def __mul__(self, other: CliffordStorage | torch.Tensor | float) -> CliffordStorage:
+        if isinstance(other, CliffordVector):
+            return self._multiply_vvr(other)
+        if isinstance(other, CliffordRotor):
+            return self._multiply_vrv(other)
+        return self._replace(vector=self.vector * other)
+
+    def __neg__(self) -> Self:
+        return self._replace(vector=-self.vector)
+
+    def __pow__(self, t: float | torch.Tensor) -> Self:
+        norm_v = torch.linalg.norm(
+            self.vector,
+            dim=-1,
+            keepdim=True,
+        ).clamp_min_(self.eps)
+        return self._replace(vector=self.vector * (norm_v.pow(t).div_(norm_v)))
+
+    def apply_elementwise(
+        self,
+        op: Callable[..., torch.Tensor],
+        *args: Any,
+        **kwargs: Any,
+    ) -> Self:
+        return self._replace(vector=op(self.vector, *args, **kwargs))
+
+    def apply_polar(
+        self,
+        op: Callable[..., torch.Tensor],
+        *args: Any,
+        **kwargs: Any,
+    ) -> Self:
+        norm_v = torch.linalg.norm(
+            self.vector,
+            dim=-1,
+            keepdim=True,
+        ).clamp_min_(self.eps)
+        u = self.vector / norm_v
+        return self._replace(vector=u.mul_(op(norm_v, *args, **kwargs)))
+
+    def angle(self) -> torch.Tensor:
+        raise NotImplementedError(
+            "Angle is only defined for Rotors / relative differences.",
+        )
+
+
+    def centered(
+        self,
+        *,
+        strength: float = 1.0,
+        dim: tuple[int, ...] | int | None = None,
+    ) -> Self:
+        # Centers the representation across batch/spatial dimensions.
+        # Shifts the spatial mean vector toward zero.
+        if strength == 0.0:
+            return self
+
+        if dim is None:
+            dim = tuple(range(1 if self.ndim > 2 else 0, self.ndim - 1))
+
+        mean_vec = self.vector.mean(dim=dim, keepdim=True)
+        if strength != 1:
+            mean_vec *= strength
+        return self._replace(vector=self.vector - mean_vec)
+
+    def normalize_std(
+        self,
+        *,
+        strength: float = 1.0,
+        dim: tuple[int, ...] | int | None = None,
+    ) -> Self:
+        # Normalizes the variance/spread across batch/spatial dimensions.
+        # Scales angular standard deviation around the circular mean.
+        if strength == 0.0:
+            return self
+        if dim is None:
+            dim = tuple(range(1 if self.ndim > 2 else 0, self.ndim - 1))
+
+        # Energy variance: E[||v - mean||^2]
+        mean_vec = self.vector.mean(dim=dim, keepdim=True)
+        diff = self.vector - mean_vec
+        var = diff.square().sum(dim=-1, keepdim=True).mean(dim=dim, keepdim=True)
+        std = var.sqrt_().clamp_min_(self.eps)
+
+        # Continuous Lie scaling: std^(-strength)
+        scale = std.pow_(-strength)
+        new_vector = diff.mul_(scale).add_(mean_vec)
+        return self._replace(vector=new_vector)
+
+
+class CliffordRotor(NamedTuple):
+    scalar: torch.Tensor
+    bivector_val: torch.Tensor
+    eps: float = 1e-06
+    split_sign: bool = False
+    blade_u: torch.Tensor | None = None
+    blade_v: torch.Tensor | None = None
+
+    @property
+    def is_rotor(self) -> bool:
+        return True
+
+    @property
+    def shape(self) -> torch.Size:
+        return self.scalar.shape
+
+    @property
+    def ndim(self) -> torch.Size:
+        return self.scalar.ndim
+
+    def clone(self) -> Self:
+        return self.__class__(
+            *(val.clone() if isinstance(val, torch.Tensor) else val for val in self)
+        )
+
+    def to(self, *args: Any, **kwargs: Any) -> Self:
+        return self.__class__(
+            *(
+                val.to(*args, **kwargs) if isinstance(val, torch.Tensor) else val
+                for val in self
+            ),
+        )
+
+    def norm_squared(
+        self,
+    ) -> torch.Tensor:
+        total, bv_squared = self.scalar**2, self.bivector_val**2
+        total = (
+            total.add_(bv_squared)
+            if not self.split_sign
+            else total.sub_(bv_squared).abs_()
+        )
+        return total.clamp_min_(self.eps)
+
+    def reverse(self) -> Self:
+        return self._replace(bivector_val=self.bivector_val.neg())
+
+    def __invert__(self) -> Self:
+        n2 = self.norm_squared()
+        new_scalar = self.scalar / n2
+        new_bv = self.bivector_val / n2.neg_()
+        return self._replace(scalar=new_scalar, bivector_val=new_bv)
+
+    def __add__(self, other: Self | torch.Tensor | float) -> Self:
+        oscalar, obv = (
+            (other.scalar, other.bivector_val)
+            if isinstance(other, self.__class__)
+            else (other, None)
+        )
+        return self._replace(
+            scalar=self.scalar + oscalar,
+            bivector_val=self.bivector_val if obv is None else self.bivector_val + obv,
+        )
+
+    def __sub__(self, other: Self | torch.Tensor | float) -> Self:
+        oscalar, obv = (
+            (other.scalar, other.bivector_val)
+            if isinstance(other, self.__class__)
+            else (other, None)
+        )
+        return self._replace(
+            scalar=self.scalar - oscalar,
+            bivector_val=self.bivector_val if obv is None else self.bivector_val - obv,
+        )
+
+    def _multiply_rvv(self, other: CliffordVector) -> CliffordVector:
         # ROTOR * VECTOR -> VECTOR
         b = other.vector
         s = self.scalar
         beta = self.bivector_val
         u, v = self.blade_u, self.blade_v
 
+        builder = partial(CliffordVector, eps=self.eps, split_sign=self.split_sign)
         if u is None or v is None:
-            return self._build_from_ref(vector=b * s, is_rotor=False)
+            return builder(vector=b * s)
 
         r2 = (
-            (s.square() - beta.square())
+            beta.square().sub_(s.square())
             if self.split_sign
-            else (s.square() + beta.square())
+            else beta.square().add_(s.square())
         )
         r = r2.abs().sqrt_().clamp_min_(self.eps)
 
-        b_perp, (b_u, b_v) = self._strip_components(b, u, v, return_sums=True)
+        b_perp, (b_u, b_v) = strip_components(b, u, v, return_sums=True, dim=-1)
         rot_u = s * b_u + beta * b_v
         rot_v = s * b_v
         rot_v = (rot_v.add_ if self.split_sign else rot_v.sub_)(beta * b_u)
 
         vec_out = (u * rot_u).add_(v * rot_v).add_(b_perp * r)
-        return self._build_from_ref(vector=vec_out, is_rotor=False)
+        return builder(vector=vec_out)
 
     def _multiply_rrr(self, other: Self) -> Self:
         # ROTOR * ROTOR -> ROTOR
@@ -961,7 +851,7 @@ class CliffordHypercomplex(Hypercomplex):
         # 1. Trivial dilation fallback if blades are missing
         if not all(val is not None for val in (u1, v1, u2, v2)):
             new_bv_val = s1 * b2 if u1 is None or v1 is None else b1 * s2
-            return self._build_from_ref(
+            return self._replace(
                 scalar=s1 * s2,
                 bivector_val=new_bv_val,
                 blade_u=u2 if u1 is None else u1,
@@ -983,9 +873,9 @@ class CliffordHypercomplex(Hypercomplex):
         coplanar_b = (s1 * b2).add_(b1 * s2)
 
         if is_coplanar.all():
-            return self._build_from_ref(
+            return self._replace(
                 scalar=coplanar_s,
-                bivector_val=coplanar_b * plane_det.sign(),
+                bivector_val=coplanar_b.mul_(plane_det.sign()),
                 blade_u=u1,
                 blade_v=v1,
             )
@@ -993,10 +883,9 @@ class CliffordHypercomplex(Hypercomplex):
         # 3. Non-coplanar composition:
         # Instead of tracking only u2, rotate the ENTIRE frame (u2, v2) through R1!
         # Both calls use _multiply_vrv (Vector * Rotor -> Vector), which is exact.
-        h_u2 = self._build_from_ref(vector=u2, is_rotor=False)
-        h_v2 = self._build_from_ref(vector=v2, is_rotor=False)
-        u2_rot = (h_u2 * self).vector
-        v2_rot = (h_v2 * self).vector
+        vbuilder = partial(CliffordVector, eps=self.eps, split_sign=self.split_sign)
+        u2_rot = (vbuilder(u2) * self).vector
+        v2_rot = (vbuilder(v2) * self).vector
 
         # The net rotation plane is the dominant 2-blade of the transformed frame:
         # Gram-Schmidt on (u2_rot, v2_rot) yields the exact rotated plane!
@@ -1005,7 +894,7 @@ class CliffordHypercomplex(Hypercomplex):
             dim=-1,
             keepdim=True,
         ).clamp_min_(self.eps)
-        v_perp = self._strip_components(v2_rot, net_u)
+        v_perp = strip_components(v2_rot, net_u, dim=-1)
         net_v = v_perp / torch.linalg.norm(
             v_perp,
             dim=-1,
@@ -1035,41 +924,433 @@ class CliffordHypercomplex(Hypercomplex):
         final_s = torch.where(is_coplanar, coplanar_s, non_coplanar_s)
         final_b = torch.where(
             is_coplanar,
-            coplanar_b * plane_det.sign(),
+            coplanar_b.mul_(plane_det.sign()),
             non_coplanar_b,
         )
         final_u = torch.where(is_coplanar, u1, net_u)
         final_v = torch.where(is_coplanar, v1, net_v)
 
-        return self._build_from_ref(
+        return self._replace(
             scalar=final_s,
             bivector_val=final_b,
             blade_u=final_u,
             blade_v=final_v,
-            is_rotor=True,
         )
+
+    def __mul__(self, other: CliffordStorage | torch.Tensor | float) -> CliffordStorage:
+        if isinstance(other, CliffordVector):
+            return self._multiply_rvv(other)
+        if isinstance(other, CliffordRotor):
+            return self._multiply_rrr(other)
+        return self._replace(
+            scalar=self.scalar * other,
+            bivector_val=self.bivector_val * other,
+        )
+
+    def __neg__(self) -> Self:
+        return self._replace(scalar=-self.scalar, bivector_val=-self.bivector_val)
+
+    def __pow__(self, t: float | torch.Tensor) -> Self:
+        s = self.scalar
+        beta = self.bivector_val
+
+        # Use atan2 for the angle in all modes to guarantee NO NaNs!
+        theta = torch.atan2(beta, s)
+        new_theta = theta * t
+
+        # Base magnitude
+        r = (s**2).add_(beta**2).sqrt_().clamp_min_(self.eps)
+        new_r = r.pow(t) if not isinstance(t, (int, float)) or t != 1.0 else r
+
+        if self.split_sign:
+            # Hyperbolic boost (split-complex)
+            new_scalar = new_theta.cosh().mul_(new_r)
+            new_bv_val = new_theta.sinh_().mul_(new_r)
+        else:
+            # Spherical rotation (Euclidean)
+            new_scalar = new_theta.cos().mul_(new_r)
+            new_bv_val = new_theta.sin_().mul_(new_r)
+        return self._replace(scalar=new_scalar, bivector_val=new_bv_val)
+
+    def apply(self, op: Callable[..., torch.Tensor], *args: Any, **kwargs: Any) -> Self:
+        z = torch.complex(self.scalar, self.bivector_val)
+        w = op(z, *args, **kwargs)
+        return self._replace(scalar=w.real, bivector_val=w.imag)
+
+    def angle(self) -> torch.Tensor:
+        return torch.atan2(self.bivector_val, self.scalar)
+
+    def centered(
+        self,
+        *,
+        strength: float = 1.0,
+        dim: tuple[int, ...] | int | None = None,
+    ) -> Self:
+        # Centers the representation across batch/spatial dimensions.
+        # Shifts the circular mean rotation angle toward zero.
+        if strength == 0.0:
+            return self
+
+        if dim is None:
+            dim = tuple(range(1 if self.ndim > 2 else 0, self.ndim - 1))
+
+        # Rotor centering: circular angle shift
+        theta = self.angle()
+        # Circular mean angle using average phasor
+        mean_s = self.scalar.mean(dim=dim, keepdim=True)
+        mean_b = self.bivector_val.mean(dim=dim, keepdim=True)
+        mean_theta = torch.atan2(mean_b, mean_s)
+        if strength != 1:
+            mean_theta *= strength
+        new_theta = theta.sub_(mean_theta)
+
+        # Preserve magnitude r while updating angle
+        r = (
+            self.bivector_val.square()
+            .add_(self.scalar.square())
+            .sqrt_()
+            .clamp_min_(self.eps)
+        )
+        new_scalar = r * (new_theta.cosh() if self.split_sign else new_theta.cos())
+        new_bv_val = r * (new_theta.sinh() if self.split_sign else new_theta.sin())
+        return self._replace(scalar=new_scalar, bivector_val=new_bv_val)
+
+    def normalize_std(
+        self,
+        *,
+        strength: float = 1.0,
+        dim: tuple[int, ...] | int | None = None,
+    ) -> Self:
+        # Normalizes the variance/spread across batch/spatial dimensions.
+        # Scales angular standard deviation around the circular mean.
+        if strength == 0.0:
+            return self
+        if dim is None:
+            dim = tuple(range(1 if self.ndim > 2 else 0, self.ndim - 1))
+
+        # Rotor std normalization: scale angular deviation
+        theta = self.angle()
+        mean_s = self.scalar.mean(dim=dim, keepdim=True)
+        mean_b = self.bivector_val.mean(dim=dim, keepdim=True)
+        mean_theta = torch.atan2(mean_b, mean_s)
+
+        # Angular deviation wrapped to [-pi, pi]
+        # delta_theta = (theta - mean_theta + torch.pi) % (2.0 * torch.pi) - torch.pi
+        delta_theta = theta.sub_(mean_theta).add_(torch.pi)
+        delta_theta %= 2.0 * torch.pi
+        delta_theta -= torch.pi
+        ang_var = delta_theta.square().mean(dim=dim, keepdim=True)
+        ang_std = ang_var.sqrt_().clamp_min_(self.eps)
+
+        scale = ang_std.pow_(-strength)
+        new_theta = mean_theta.add_(delta_theta.mul_(scale))
+
+        r = (
+            self.bivector_val.square()
+            .add_(self.scalar.square())
+            .sqrt_()
+            .clamp_min_(self.eps)
+        )
+        new_scalar = r * (new_theta.cosh() if self.split_sign else new_theta.cos())
+        new_bv_val = r * (new_theta.sinh() if self.split_sign else new_theta.sin())
+        return self._replace(scalar=new_scalar, bivector_val=new_bv_val)
+
+
+CliffordStorage = CliffordVector | CliffordRotor
+
+
+class CliffordHypercomplex(Hypercomplex):
+    #     Clifford / Geometric Algebra Cl(D, 0) element for tensor dimensions.
+    #
+    #     Represents a multivector in a reduced, factorized O(D) representation:
+    #         X = scalar + vector + bivector_magnitude * (blade_u ^ blade_v)
+    #
+    #     - Grade 0: scalar (shape [..., 1])
+    #     - Grade 1: vector (shape [..., D])
+    #     - Grade 2: simple bivector / 2-blade stored as orthonormal pair (u, v)
+    #                and magnitude beta (shape [..., 1]).
+
+    storage: CliffordStorage
+
+    def __init__(
+        self,
+        tensor: torch.Tensor,
+        *,
+        target_dim: int = -1,
+        move_dim: bool = True,
+        split_sign: bool = False,
+        eps: float | None = None,
+    ):
+        if target_dim < 0:
+            target_dim = tensor.ndim + target_dim
+        if eps is None:
+            eps = get_eps(eps=eps, ref=tensor)
+        self.eps = eps
+        self.target_dim = target_dim
+        v = (
+            tensor
+            if target_dim == tensor.ndim - 1 or not move_dim
+            else tensor.movedim(target_dim, -1)
+        )
+        self.storage = CliffordVector(v, eps=self.eps, split_sign=split_sign)
+
+    @property
+    def is_rotor(self) -> bool:
+        return self.storage.is_rotor
+
+    @property
+    def split_sign(self) -> bool:
+        return self.storage.split_sign
+
+    @split_sign.setter
+    def split_sign(self, value: bool) -> None:
+        self.storage = self.storage._replace(split_sign=value)
+
+    def promote(self, tensor: torch.Tensor, *, move_dim: bool = True) -> Self:
+        if self.is_rotor:
+            raise ValueError("Can't promote from a rotor")
+        tshp, shp = tensor.shape, self.storage.shape
+        td = self.target_dim
+        if (
+            tensor.ndim != self.vector_tensor.ndim
+            or (not move_dim and tshp != shp)
+            or (
+                move_dim
+                and (
+                    tshp[:td] != shp[:td]
+                    or tshp[td] != shp[-1]
+                    or tshp[td + 1 :] != shp[td:-1]
+                )
+            )
+        ):
+            raise ValueError("Incompatible shape for promotion")
+        return self.__class__(
+            tensor,
+            target_dim=self.target_dim,
+            move_dim=move_dim,
+            eps=self.eps,
+            split_sign=self.split_sign,
+        )
+
+    @classmethod
+    def _build(
+        cls,
+        *,
+        split_sign: bool,
+        target_dim: int,
+        eps: float,
+        storage: CliffordStorage | None = None,
+        scalar: torch.Tensor | None = None,
+        vector: torch.Tensor | None = None,
+        bivector_val: torch.Tensor | None = None,
+        blade_u: torch.Tensor | None = None,
+        blade_v: torch.Tensor | None = None,
+        is_rotor: bool | None = None,
+    ) -> Self:
+        obj = cls.__new__(cls)
+        obj.target_dim = target_dim
+        obj.eps = eps
+        if storage is not None:
+            obj.storage = storage
+            return obj
+        if not is_rotor:
+            if vector is None:
+                raise ValueError("vector must be set when building a vector")
+            obj.storage = CliffordVector(vector, eps=eps, split_sign=split_sign)
+            return obj
+        if scalar is None or bivector_val is None:
+            raise ValueError(
+                "scalar and bivector_val must be set when building a rotor",
+            )
+        obj.storage = CliffordRotor(
+            scalar=scalar,
+            bivector_val=bivector_val,
+            blade_u=blade_u,
+            blade_v=blade_v,
+            eps=eps,
+            split_sign=split_sign,
+        )
+        return obj
+
+    def _build_from_ref(
+        self,
+        *,
+        storage: CliffordStorage | None = None,
+        scalar: torch.Tensor | None = None,
+        vector: torch.Tensor | None = None,
+        bivector_val: torch.Tensor | None = None,
+        is_rotor: bool | None = None,
+        blade_u: torch.Tensor | None = None,
+        blade_v: torch.Tensor | None = None,
+    ) -> Self:
+        builder = partial(
+            self._build,
+            eps=self.eps,
+            target_dim=self.target_dim,
+            split_sign=self.split_sign,
+        )
+        if storage is not None:
+            return builder(storage=storage)
+        i_am_rotor = self.is_rotor
+        building_rotor = i_am_rotor if is_rotor is None else is_rotor
+        st: CliffordStorage = self.storage
+        match st:
+            case CliffordRotor() if building_rotor:
+                scalar = st.scalar if scalar is None else scalar
+                bivector_val = st.bivector_val if bivector_val is None else bivector_val
+            case CliffordVector() if not building_rotor and vector is None:
+                vector = st.vector
+        return builder(
+            scalar=scalar,
+            vector=vector,
+            bivector_val=bivector_val,
+            is_rotor=building_rotor,
+            blade_u=blade_u,
+            blade_v=blade_v,
+        )
+
+    def _from_storage(self, storage: CliffordStorage) -> Self:
+        return self._build_from_ref(storage=storage)
+
+    @property
+    def string_type(self):
+        return "rotor" if self.is_rotor else "vector"
+
+    @property
+    def vector_tensor(self) -> torch.Tensor:
+        st = self.storage
+        if isinstance(st, CliffordVector):
+            return st.vector
+        raise RuntimeError("Can't get tensor (vector) for a rotor")
+
+    def extract(self) -> torch.Tensor:
+        # Extract the Grade-1 vector back to the original tensor dimension layout.
+        st = self.storage
+        if not isinstance(st, CliffordVector):
+            raise RuntimeError("Can't extract a rotor")  # noqa: TRY004
+        v = st.vector
+        return v if self.target_dim == v.ndim - 1 else v.movedim(-1, self.target_dim)
+
+    def clone(self) -> Self:
+        return self._from_storage(self.storage.clone())
+
+    def to(self, *args: Any, **kwargs: Any) -> Self:
+        return self._from_storage(self.storage.to(*args, **kwargs))
+
+    # -------------------------------------------------------------------------
+    # Algebraic Norms and Inversion
+    # -------------------------------------------------------------------------
+
+    def norm_squared(self) -> torch.Tensor:
+        # Calculates the squared magnitude: ||s||^2 + ||v||^2 + ||B||^2.
+        return self.storage.norm_squared()
+
+    def norm(self) -> torch.Tensor:
+        return self.norm_squared().sqrt_()
+
+    def reverse(self) -> Self:
+        # Clifford Reversion (~X).
+        # Reverses the order of vector factors:
+        # - Scalars (Grade 0) are unchanged: ~s = s
+        # - Vectors (Grade 1) are unchanged: ~v = v
+        # - Bivectors (Grade 2) flip sign: ~(u ^ v) = (v ^ u) = -(u ^ v)
+        return self._from_storage(self.storage.reverse())
+
+    def inverse(self) -> Self:
+        # Multiplicative inverse: X^-1 = ~X / ||X||^2.
+        return self._from_storage(~self.storage)
+
+    def __invert__(self) -> Self:
+        return self.inverse()
+
+    # -------------------------------------------------------------------------
+    # Geometric Product & Arithmetic
+    # -------------------------------------------------------------------------
+
+    def get_scalar_value(self, other: Any) -> float | torch.Tensor | None:  # noqa: PLR0911
+        if isinstance(other, (float, int)):
+            return float(other)
+        if not isinstance(other, torch.Tensor):
+            return None
+        st = self.storage
+        ndim = st.ndim
+        if other.ndim > ndim:
+            errstr = f"Input tensor value with shape {other.shape} (ndim={other.ndim}) cannot be used for operations with self shape {self.storage.shape} (ndim={ndim})"
+            raise ValueError(errstr)
+        if other.ndim == 0 or other.numel() == 1:
+            return other.reshape(())
+
+        if other.shape[:-1] == st.shape[:-1] and other.shape[-1] == 1:
+            return other
+
+        if other.ndim > self.target_dim and other.shape[self.target_dim] == 1:
+            if self.target_dim != other.ndim - 1:
+                other = other.movedim(self.target_dim, -1)
+        elif other.shape[-1] != 1:
+            return None
+        if other.ndim == ndim:
+            return other
+        return other.reshape((*other.shape, *(1,) * (ndim - other.ndim)))
+
+    def _add_sub(
+        self,
+        other: torch.Tensor | Self | float,
+        *,
+        subtract: bool = False,
+    ) -> Self:
+        sval = self.get_scalar_value(other)
+        if sval is not None:
+            return self._from_storage(
+                self.storage - sval if subtract else self.storage + sval,
+            )
+        opname = "subtract" if subtract else "add"
+        if isinstance(other, torch.Tensor):
+            if self.is_rotor:
+                errstr = f"Cannot {opname} a vector with a rotor"
+                raise TypeError(errstr)
+            other = self.__class__(other, target_dim=self.target_dim, eps=self.eps)
+        elif self.is_rotor != other.is_rotor:
+            errstr = f"Cannot {opname} a {other.string_type} with a {self.string_type}."
+            raise TypeError(errstr)
+
+        new_storage = (
+            self.storage - other.storage if subtract else self.storage + other.storage
+        )
+        return self._from_storage(new_storage)
+
+    def __add__(self, other: torch.Tensor | Self | float) -> Self:
+        return self._add_sub(other)
+
+    def __sub__(self, other: torch.Tensor | Self | float) -> Self:
+        return self._add_sub(other, subtract=True)
+
+    def __neg__(self) -> Self:
+        return self._from_storage(-self.storage)
+
+    # Projects out orthonormal components from the base.
+    def _strip_components(
+        self,
+        base: torch.Tensor,
+        *args: torch.Tensor,
+        return_sums: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+        return strip_components(base, *args, return_sums=return_sums, dim=-1)
 
     def multiply(self, other: Self | torch.Tensor | float) -> Self:
         # The Clifford Geometric Product: a * b = a . b + a ^ b.
         sval = self.get_scalar_value(other)
         if sval is not None:
-            return self._build_from_ref(
-                scalar=self.scalar * other,
-                vector=self.vector * other,
-                bivector_val=self.bivector_val * other,
-                blade_u=self.blade_u,
-                blade_v=self.blade_v,
-            )
-        if isinstance(other, torch.Tensor):
-            other = self.__class__(other, target_dim=self.target_dim, eps=self.eps)
-
-        handlers = {
-            (False, False): self._multiply_vvr,
-            (False, True): self._multiply_vrv,
-            (True, False): self._multiply_rvv,
-            (True, True): self._multiply_rrr,
-        }
-        return handlers[(self.is_rotor, other.is_rotor)](other)
+            other = sval
+        elif isinstance(other, torch.Tensor):
+            other = self.__class__(
+                other,
+                target_dim=self.target_dim,
+                split_sign=self.split_sign,
+                eps=self.eps,
+            ).storage
+        else:
+            other = other.storage
+        return self._from_storage(self.storage * other)
 
     def __mul__(self, other: Self | torch.Tensor | float) -> Self:
         return self.multiply(other)
@@ -1096,94 +1377,11 @@ class CliffordHypercomplex(Hypercomplex):
             raise ValueError(
                 "Input to pow must be compatible with scalar treatment",
             )
-        if not self.is_rotor:
-            # Pure vector power: scales magnitude by t
-            norm_v = torch.linalg.norm(
-                self.vector,
-                dim=-1,
-                keepdim=True,
-            ).clamp_min_(self.eps)
-            new_v = self.vector * (norm_v.pow(t).div_(norm_v))
-            return self._build_from_ref(
-                scalar=self.scalar.clone(),
-                vector=new_v,
-                bivector_val=self.bivector_val.clone(),
-            )
-        s = self.scalar
-        beta = self.bivector_val
-
-        # Use atan2 for the angle in all modes to guarantee NO NaNs!
-        theta = torch.atan2(beta, s)
-        new_theta = theta * t
-
-        # Base magnitude
-        r = (s**2).add_(beta**2).sqrt_().clamp_min_(self.eps)
-        new_r = r.pow(t) if not isinstance(t, (int, float)) or t != 1.0 else r
-
-        if self.split_sign:
-            # Hyperbolic boost (split-complex)
-            new_scalar = new_theta.cosh().mul_(new_r)
-            new_bv_val = new_theta.sinh_().mul_(new_r)
-        else:
-            # Spherical rotation (Euclidean)
-            new_scalar = new_theta.cos().mul_(new_r)
-            new_bv_val = new_theta.sin_().mul_(new_r)
-
-        return self._build_from_ref(
-            scalar=new_scalar,
-            bivector_val=new_bv_val,
-            blade_u=self.blade_u,
-            blade_v=self.blade_v,
-        )
-
-    def mean(self, dim: tuple[int, ...] | int | None = None) -> Self:
-        if not self.is_rotor:
-            # Grade-1 Vector: Standard spatial/batch barycenter
-            return self._build_from_ref(
-                scalar=self.scalar.mean(dim=dim, keepdim=True),
-                vector=self.vector.mean(dim=dim, keepdim=True),
-                bivector_val=torch.zeros_like(self.bivector_val),
-            )
-        # For rotors, a linear mean of angles or circular mean is required.
-        # Alternatively, average the scalar and bivector components:
-        s = self.scalar.mean(dim=dim, keepdim=True)
-        b = self.bivector_val.mean(dim=dim, keepdim=True)
-        # Normalize to keep on the unit rotor manifold if desired:
-        r = (s**2).add_(b**2).sqrt_().clamp_min_(self.eps)
-        return self._build_from_ref(
-            scalar=s / r,
-            vector=torch.zeros_like(self.vector),
-            bivector_val=b / r,
-            blade_u=self.blade_u,
-            blade_v=self.blade_v,
-        )
-
-    def var(self, dim: tuple[int, ...] | int | None = None) -> torch.Tensor:
-        if self.is_rotor:
-            # Angular variance
-            theta = self.angle()
-            mean_theta = theta.mean(dim=dim, keepdim=True)
-            return theta.sub_(mean_theta).pow_(2).mean(dim=dim, keepdim=True)
-
-        # Grade-1 Vector: Total energy variance (trace of covariance)
-        if dim is None:
-            ndim = self.vector_tensor.ndim
-            dim = 0 if ndim < 3 else tuple(range(1, ndim - 1))
-        diff = self.vector - self.vector.mean(dim=dim, keepdim=True)
-        return diff.pow_(2).sum(dim=-1, keepdim=True).mean(dim=dim, keepdim=True)
-
-    def std(self, dim: tuple[int, ...] | int | None = None) -> torch.Tensor:
-        return self.var(dim=dim).sqrt_()
-
-    def _get_reduction_dims(self, dim: tuple[int, ...] | int | None) -> tuple[int, ...]:
-        if dim is not None:
-            return (dim,) if isinstance(dim, int) else dim
-        # Default: reduce over all dimensions EXCEPT the target dimension (-1)
-        ndim = self.vector.ndim if not self.is_rotor else self.scalar.ndim
-        return tuple(range(1 if ndim > 2 else 0, ndim - 1))
+        return self._from_storage(self.storage**t)
 
     def centered(
         self,
+        *,
         strength: float = 1.0,
         dim: tuple[int, ...] | int | None = None,
     ) -> Self:
@@ -1192,45 +1390,7 @@ class CliffordHypercomplex(Hypercomplex):
         - For Vectors: Shifts the spatial mean vector toward zero.
         - For Rotors: Shifts the circular mean rotation angle toward zero.
         """
-        if strength == 0.0:
-            return self.clone()
-
-        red_dims = self._get_reduction_dims(dim)
-
-        if not self.is_rotor:
-            mean_vec = self.vector.mean(dim=red_dims, keepdim=True)
-            return self._build_from_ref(
-                scalar=self.scalar.clone(),
-                vector=self.vector - (strength * mean_vec),
-                bivector_val=self.bivector_val.clone(),
-                blade_u=self.blade_u,
-                blade_v=self.blade_v,
-            )
-
-        # Rotor centering: circular angle shift
-        theta = self.angle()
-        # Circular mean angle using average phasor
-        mean_s = self.scalar.mean(dim=red_dims, keepdim=True)
-        mean_b = self.bivector_val.mean(dim=red_dims, keepdim=True)
-        mean_theta = torch.atan2(mean_b, mean_s)
-
-        new_theta = theta - (strength * mean_theta)
-
-        # Preserve magnitude r while updating angle
-        r = (
-            (self.scalar.square() + self.bivector_val.square())
-            .sqrt()
-            .clamp_min(self.eps)
-        )
-        new_scalar = r * (new_theta.cosh() if self.split_sign else new_theta.cos())
-        new_bv_val = r * (new_theta.sinh() if self.split_sign else new_theta.sin())
-
-        return self._build_from_ref(
-            scalar=new_scalar,
-            bivector_val=new_bv_val,
-            blade_u=self.blade_u,
-            blade_v=self.blade_v,
-        )
+        return self._from_storage(self.storage.centered(strength=strength, dim=dim))
 
     def normalize_std(
         self,
@@ -1242,109 +1402,44 @@ class CliffordHypercomplex(Hypercomplex):
         - For Vectors: Scales energy variance (trace of covariance) to 1.0.
         - For Rotors: Scales angular standard deviation around the circular mean.
         """
-        if strength == 0.0:
-            return self.clone()
-
-        red_dims = self._get_reduction_dims(dim)
-
-        if not self.is_rotor:
-            # Energy variance: E[||v - mean||^2]
-            mean_vec = self.vector.mean(dim=red_dims, keepdim=True)
-            diff = self.vector - mean_vec
-            var = (
-                diff.square().sum(dim=-1, keepdim=True).mean(dim=red_dims, keepdim=True)
-            )
-            std = var.sqrt().clamp_min(self.eps)
-
-            # Continuous Lie scaling: std^(-strength)
-            scale = std.pow(-strength)
-            new_vector = mean_vec + (diff * scale)
-
-            return self._build_from_ref(
-                scalar=self.scalar.clone(),
-                vector=new_vector,
-                bivector_val=self.bivector_val.clone(),
-                blade_u=self.blade_u,
-                blade_v=self.blade_v,
-            )
-
-        # Rotor std normalization: scale angular deviation
-        theta = self.angle()
-        mean_s = self.scalar.mean(dim=red_dims, keepdim=True)
-        mean_b = self.bivector_val.mean(dim=red_dims, keepdim=True)
-        mean_theta = torch.atan2(mean_b, mean_s)
-
-        # Angular deviation wrapped to [-pi, pi]
-        delta_theta = (theta - mean_theta + torch.pi) % (2.0 * torch.pi) - torch.pi
-        ang_var = delta_theta.square().mean(dim=red_dims, keepdim=True)
-        ang_std = ang_var.sqrt().clamp_min(self.eps)
-
-        scale = ang_std.pow(-strength)
-        new_theta = mean_theta + (delta_theta * scale)
-
-        r = (
-            (self.scalar.square() + self.bivector_val.square())
-            .sqrt()
-            .clamp_min(self.eps)
-        )
-        new_scalar = r * (new_theta.cosh() if self.split_sign else new_theta.cos())
-        new_bv_val = r * (new_theta.sinh() if self.split_sign else new_theta.sin())
-
-        return self._build_from_ref(
-            scalar=new_scalar,
-            bivector_val=new_bv_val,
-            blade_u=self.blade_u,
-            blade_v=self.blade_v,
+        return self._from_storage(
+            self.storage.normalize_std(strength=strength, dim=dim),
         )
 
     def angle(self) -> torch.Tensor:
         # Returns the rotation angle theta in radians.
-        if not self.is_rotor:
-            raise ValueError("Angle is only defined for Rotors / relative differences.")
-        return torch.atan2(self.bivector_val, self.scalar)
+        return self.storage.angle()
 
     def with_angle(self, new_angle: torch.Tensor) -> Self:
         # Reconstructs the rotor with a new angle, preserving the rotation plane.
-        if not self.is_rotor:
-            raise ValueError(
+        st = self.storage
+        if not isinstance(st, CliffordRotor):
+            raise TypeError(
                 "with_angle is only defined for Rotors / relative differences.",
             )
 
         new_scalar = new_angle.cosh() if self.split_sign else new_angle.cos()
         new_beta = new_angle.sinh() if self.split_sign else new_angle.sin()
 
-        return self._build_from_ref(
-            scalar=new_scalar,
-            vector=torch.zeros_like(self.vector),
-            bivector_val=new_beta,
-            blade_u=self.blade_u,
-            blade_v=self.blade_v,
-        )
+        return self._from_storage(st._replace(scalar=new_scalar, bivector_val=new_beta))
 
     def to_vector(self, reference: Self | None = None) -> Self:
         # Converts a Rotor/Bivector twist into a physical Vector perturbation.
         # If already a Vector, returns self.
-        if not self.is_rotor:
+        if not isinstance(self.storage, CliffordRotor):
             return self
-
+        st = self.storage
         # If it has a defined rotation plane, the twist vector points along blade_v
-        if self.blade_v is not None:
+        if st.blade_v is not None:
             # Vector pointing 90 degrees away in the plane, scaled by bivector magnitude
-            twist_vec = self.bivector_val * self.blade_v
+            twist_vec = st.bivector_val * st.blade_v
         elif reference is not None and not reference.is_rotor:
             # Fallback: if no plane is set, scale along the reference vector
-            twist_vec = self.scalar * reference.vector
+            twist_vec = st.scalar * reference.storage.vector
         else:
-            twist_vec = torch.zeros_like(self.vector)
+            raise ValueError("No reference to create a vector from")
 
-        return self._build_from_ref(
-            scalar=torch.zeros_like(self.scalar),
-            vector=twist_vec,
-            bivector_val=torch.zeros_like(self.bivector_val),
-            blade_u=None,
-            blade_v=None,
-            is_rotor=False,
-        )
+        return self._build_from_ref(vector=twist_vec, is_rotor=False)
 
     def apply(
         self,
@@ -1353,38 +1448,14 @@ class CliffordHypercomplex(Hypercomplex):
         elementwise: bool = False,
         **kwargs: Any,
     ) -> Self:
+        st = self.storage
         # 1. ROTORS: Exact 2D complex subalgebra (scalar + i * bivector)
-        if self.is_rotor:
-            z = torch.complex(self.scalar, self.bivector_val)
-            w = op(z, *args, **kwargs)
-            return self._build_from_ref(
-                scalar=w.real,
-                vector=torch.zeros_like(self.vector),
-                bivector_val=w.imag,
-                blade_u=self.blade_u,
-                blade_v=self.blade_v,
+        if isinstance(st, CliffordRotor):
+            st = st.apply(op, *args, **kwargs)
+        else:
+            st = (st.apply_elementwise if elementwise else st.apply_polar)(
+                op,
+                *args,
+                **kwargs,
             )
-
-        # 2. VECTORS: Elementwise operation across channels
-        if elementwise:
-            return self._build_from_ref(
-                scalar=self.scalar.clone(),
-                vector=op(self.vector, *args, **kwargs),
-                bivector_val=self.bivector_val.clone(),
-                is_rotor=False,
-            )
-
-        # 3. VECTORS (Polar): Transforms magnitude, preserves direction
-        norm_v = torch.linalg.norm(
-            self.vector,
-            dim=-1,
-            keepdim=True,
-        ).clamp_min_(self.eps)
-        u = self.vector / norm_v
-        new_vector = u.mul_(op(norm_v, *args, **kwargs))
-        return self._build_from_ref(
-            scalar=self.scalar.clone(),
-            vector=new_vector,
-            bivector_val=self.bivector_val.clone(),
-            is_rotor=False,
-        )
+        return self._from_storage(st)

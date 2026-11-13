@@ -642,8 +642,8 @@ class CliffordHyperSampler(NamedTuple):
             if noise_angle is not None
             else torch.randn(
                 (*v_hx.shape[:-1], 1),
-                device=hx.vector.device,
-                dtype=hx.vector.dtype,
+                device=hx.vector_tensor.device,
+                dtype=hx.vector_tensor.dtype,
             )
         )
         angle_rad *= (sigma_up * self.s_noise) / norm_v
@@ -670,7 +670,7 @@ class CliffordHyperSampler(NamedTuple):
         nullspace_reference: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if isinstance(x, CliffordHypercomplex):
-            x = x.extract(fold_scalar=False)
+            x = x.extract()
         if self.eta <= 0:
             return x
 
@@ -691,7 +691,7 @@ class CliffordHyperSampler(NamedTuple):
             noise_vector=noise_vector,
             noise_angle=noise_angle,
             hnull=hnull,
-        ).extract(fold_scalar=False)
+        ).extract()
 
     def heun_derivative(
         self,
@@ -728,7 +728,7 @@ class CliffordHyperSampler(NamedTuple):
         interp_rotor = rel_rotor**blend_ratio
 
         # 4. Rotate u1 along the geodesic and scale by target speed
-        u_rotated = (hu1 * interp_rotor).extract(fold_scalar=False)
+        u_rotated = (hu1 * interp_rotor).extract()
         return u_rotated * target_speed
 
     def heun_step(
@@ -837,7 +837,7 @@ class CliffordHyperSampler(NamedTuple):
         target_speed = (speed_curr + speed_accel).clamp_min_(eps)
 
         # Reconstruct the curved derivative
-        return (unit_d * target_speed).extract(fold_scalar=False)
+        return (unit_d * target_speed).extract()
 
     def multistep_legacy_step(
         self,
@@ -968,7 +968,7 @@ class CliffordHyperSampler(NamedTuple):
         target_speed = (norm_curr + speed_accel).clamp_min(eps)
 
         # 5. Reconstruct steered clean target
-        u_steered = hu_steered.extract(fold_scalar=False)
+        u_steered = hu_steered.extract()
         denoised_steered = u_steered.mul_(-target_speed).add_(x)
 
         return denoised_steered, r_turn
@@ -1143,7 +1143,7 @@ class CliffordHyperSampler(NamedTuple):
             cum_w += w_next
 
         # 3. Reconstruct combined vector: unit geodesic direction * total speed
-        unit_dir = hu_curr.extract(fold_scalar=False)
+        unit_dir = hu_curr.extract()
         return unit_dir * total_speed
 
     def butcher_tableau_step(

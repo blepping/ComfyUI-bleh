@@ -6042,7 +6042,9 @@ class TwistMode(Blenum):
     CURVATURE = auto()
     BOOST = auto()
     ASSOCIATOR = auto()
-    ANTI_COMMUTATOR = auto()
+    WILSON_LOOP = auto()
+    ROTOR_COMMUTATOR = auto()
+    ROTOR_ADJOINT = auto()
     CURL_REFLECTED_NULLSPACE = auto()
     CURL_REFLECTED_DOUBLE_ROTATION = auto()
     CURL_BOOSTED_NULLSPACE = auto()
@@ -6270,6 +6272,64 @@ class HyperGeometricBlend(HyperBlend):
         )
         return ((ha * hb) * hc) - (ha * (hb * hc))
 
+    def twist_wilson_loop(self, ha: Hypercomplex, hb: Hypercomplex) -> Hypercomplex:
+        # Reference vector c (or rolled fallback)
+        if self.twist_reference is not None:
+            hc = ha.promote(self.twist_reference)
+        else:
+            hc = ha.promote(ha.vector_tensor.roll(1, -1), move_dim=False)
+
+        # 3 cyclic relative rotors: a -> b -> c -> a
+        r_ab = ~ha * hb
+        r_bc = ~hb * hc
+        r_ca = ~hc * ha
+
+        # Rotor * Rotor * Rotor composition (uses _multiply_rrr twice!)
+        r_loop = (r_ab * r_bc) * r_ca
+
+        # Scale loop angle by twist_scale
+        scaled_loop = r_loop.with_angle(r_loop.angle() * self.twist_scale)
+
+        # Holonomy displacement on vector a
+        v_transported = ha * scaled_loop
+        return v_transported - ha
+
+    def twist_rotor_commutator(
+        self,
+        ha: Hypercomplex,
+        hb: Hypercomplex,
+    ) -> Hypercomplex:
+        # Two input rotations in different planes:
+        r1 = ~ha * hb  # plane span(a, b)
+
+        if self.twist_reference is not None:
+            hc = ha.promote(self.twist_reference)
+        else:
+            hc = ha.promote(ha.vector_tensor.roll(1, -1), move_dim=False)
+        r2 = ~ha * hc  # plane span(a, c)
+
+        # Lie bracket on Spin(D): R1 * R2 - R2 * R1
+        # Uses _multiply_rrr twice!
+        return (r1 * r2) - (r2 * r1)
+
+    def twist_rotor_adjoint(self, ha: Hypercomplex, hb: Hypercomplex) -> Hypercomplex:
+        # Primary geodesic rotor from a to b
+        r1 = ~ha * hb
+
+        # Secondary rotation against reference
+        if self.twist_reference is not None:
+            hc = ha.promote(self.twist_reference)
+        else:
+            hc = ha.promote(ha.vector_tensor.roll(1, -1), move_dim=False)
+        r2 = ~ha * hc
+
+        # Transport the plane of R2 along the geodesic R1: R1 * R2 * R1^-1
+        r_transported = (r1 * r2) * ~r1
+
+        # Apply the transported rotation to vector a
+        v_adj = ha * r_transported
+        return v_adj - ha
+
     def _twist_split_sign(
         self,
         ha: Hypercomplex,
@@ -6303,27 +6363,13 @@ class HyperGeometricBlend(HyperBlend):
     ) -> Hypercomplex:
         t1, t2 = ha, hb
         if self.twist_center_higher_order_input_strength != 0:
-            t1m = t1.mean(dim=-1)
-            t2m = t2.mean(dim=-1)
-            if self.twist_center_higher_order_input_strength != 1:
-                t1m = t1m * self.twist_center_higher_order_input_strength
-                t2m = t2m * self.twist_center_higher_order_input_strength
-            t1 = t1 - t1m
-            t2 = t2 - t2m
+            t1 = t1.centered(strength=self.twist_center_higher_order_input_strength)
+            t2 = t2.centered(strength=self.twist_center_higher_order_input_strength)
         if self.twist_normalize_higher_order:
             t1, t2 = self.norm_hypers(op1(self, t1, t2), op2(self, t1, t2))
-        result = op3(self, t1, t2)
-        if self.twist_center_higher_order_output_strength == 0:
-            return result
-        rm = result.mean(dim=-1)
-        if self.twist_center_higher_order_output_strength != 1:
-            rm = rm * self.twist_center_higher_order_output_strength
-        return result - rm
-        # tw1, tw2 = op1(self, ha, hb), op2(self, ha, hb)
-        # return op3(self, tw1, tw2)
-        # tw1, tw2 = self.norm_hypers(op1(self, ha, hb), op2(self, ha, hb))
-        # return op3(self, tw1 * ha.norm(), tw2 * hb.norm())
-        # return op3(self, *self.norm_hypers(op1(self, ha, hb), op2(self, ha, hb)))
+        return op3(self, t1, t2).centered(
+            strength=self.twist_center_higher_order_output_strength,
+        )
 
     twist_curl_reflected_nullspace = partialmethod(
         _twist_higher_order,
@@ -6420,14 +6466,8 @@ class HyperGeometricBlend(HyperBlend):
         ti1, ti2 = hyper_a, hyper_b
         input_centering = self.twist_input_center_strength
         if input_centering != 0:
-            ti1m = ti1.vector_tensor.mean(dim=-1, keepdim=True)
-            ti2m = ti2.vector_tensor.mean(dim=-1, keepdim=True)
-            if input_centering != 1:
-                ti1m *= input_centering
-                ti2m *= input_centering
-            ti1 = ti1 - ti1m
-            ti2 = ti2 - ti2m
-            del ti1m, ti2m
+            ti1 = ti1.centered(strength=input_centering)
+            ti2 = ti2.centered(strength=input_centering)
         if inormmode == TwistInputNormMode.NORM:
             ti1 = ti1 / ti1.norm()
             ti2 = ti2 / ti2.norm()
@@ -6443,11 +6483,9 @@ class HyperGeometricBlend(HyperBlend):
                 .mul_(twist_scale)
             )
             normalized_twist = twist_vector / tbase_norm
-            scaled_twist = (normalized_twist * ld_norm_scaled).extract(
-                fold_scalar=False,
-            )
+            scaled_twist = (normalized_twist * ld_norm_scaled).extract()
         else:
-            scaled_twist = twist_vector.extract(fold_scalar=False)
+            scaled_twist = twist_vector.extract()
             if onormmode == TwistOutputNormMode.STD:
                 twist_std = scaled_twist.std(
                     dim=self.dim,
@@ -6787,9 +6825,9 @@ def clifford_geometric_blend(
             .mul_(twist_scale)
         )
         normalized_twist = twist_vector / tbase_norm
-        scaled_twist = (normalized_twist * ld_norm_scaled).extract(fold_scalar=False)
+        scaled_twist = (normalized_twist * ld_norm_scaled).extract()
     else:
-        scaled_twist = twist_vector.extract(fold_scalar=False)
+        scaled_twist = twist_vector.extract()
         if twist_scale != 1.0:
             scaled_twist = scaled_twist * twist_scale
 
