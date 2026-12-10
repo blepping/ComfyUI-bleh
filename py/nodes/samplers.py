@@ -17,9 +17,9 @@ from comfy import model_sampling
 from comfy.k_diffusion.sampling import get_ancestral_step
 from comfy.samplers import KSAMPLER, KSampler, k_diffusion_sampling
 
-from .. import latent_utils as lutils  # noqa: TID252
-from ..hypercomplex import CliffordHypercomplex  # noqa: TID252
-from ..utils import get_eps  # noqa: TID252
+from .. import latent_utils as lutils
+from ..hypercomplex import CliffordHypercomplex
+from ..utils import get_eps
 from .misc import Wildcard
 
 if TYPE_CHECKING:
@@ -724,11 +724,11 @@ class CliffordHyperSampler(NamedTuple):
         hu2 = hu1.promote(u2)
 
         # 3. Unit Rotor (~u1 * u2 has norm 1.0 identically)
-        rel_rotor = ~hu1 * hu2
-        interp_rotor = rel_rotor**blend_ratio
-
         # 4. Rotate u1 along the geodesic and scale by target speed
-        u_rotated = (hu1 * interp_rotor).extract()
+        # rel_rotor = ~hu1 * hu2
+        # interp_rotor = rel_rotor**blend_ratio
+        # u_rotated = (hu1 * interp_rotor).extract()
+        u_rotated = hu1.slerp(hu2, blend_ratio).extract()
         return u_rotated * target_speed
 
     def heun_step(
@@ -947,17 +947,17 @@ class CliffordHyperSampler(NamedTuple):
             r1 = r_turn_prev
             r2 = r_turn
 
-            # 1. Trace the closed loop through both rotation planes
+            # Trace the closed loop through both rotation planes
             u_loop = hu_curr * r2
             u_loop = u_loop * r1
             u_loop = u_loop * ~r2
             u_loop = u_loop * ~r1
 
-            # 2. Extract the true holonomy rotor between hu_curr and u_loop (vector * vector -> ROTOR)
-            r_holo = (~hu_curr * u_loop) ** hscale
-
-            # 3. Apply the holonomy correction to hu_curr (vector * rotor -> VECTOR)
-            hu_curr = hu_curr * r_holo
+            # Extract holonomy rotor between hu_curr and u_loop (vector * vector -> ROTOR)
+            # and apply the correction (vector * rotor -> VECTOR)
+            hu_curr = hu_curr.slerp(u_loop, hscale)
+            # r_holo = (~hu_curr * u_loop) ** hscale
+            # hu_curr = hu_curr * r_holo
 
         # 3. Angular Momentum Extrapolation along the manifold
         r_forward = r_turn ** (0.5 * step_ratio * ascale)

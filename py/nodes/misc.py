@@ -9,17 +9,19 @@ import random
 from decimal import Decimal
 from functools import partial
 from itertools import pairwise
-from typing import TYPE_CHECKING, Any, NamedTuple, Sequence
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
+
 from comfy import model_management
 from comfy.model_management import throw_exception_if_processing_interrupted
 
 from .. import latent_utils as lutils
 from ..better_previews.previewer import PREVIEWER_STATE, ensure_previewer
+from ..tensor_manipulation.util import ortho_projection
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
 
 class DiscardPenultimateSigma:
@@ -509,9 +511,7 @@ class BlehModelProcessLatentIn:
     @classmethod
     def go(cls, *, model, latent: dict) -> tuple[dict]:
         latent_format = model.model.latent_format
-        samples = (
-            latent["samples"].detach().to(device="cpu", dtype=torch.float32, copy=True)
-        )
+        samples = latent["samples"].to(copy=True)
         return (latent | {"samples": latent_format.process_in(samples)},)
 
 
@@ -533,9 +533,7 @@ class BlehModelProcessLatentOut:
     @classmethod
     def go(cls, *, model, latent: dict) -> tuple[dict]:
         latent_format = model.model.latent_format
-        samples = (
-            latent["samples"].detach().to(device="cpu", dtype=torch.float32, copy=True)
-        )
+        samples = latent["samples"].to(copy=True)
         return (latent | {"samples": latent_format.process_out(samples)},)
 
 
@@ -1069,7 +1067,7 @@ class ContrastiveOrthoCFG(NamedTuple):
         if start_dim > end_dim:
             start_dim, end_dim = end_dim, start_dim
         dims = tuple(range(start_dim, end_dim + 1))
-        uncond_par = lutils.ortho_projection(cond, uncond, dim=dims)
+        uncond_par = ortho_projection(cond, uncond, dim=dims)
         uncond_ortho = uncond - uncond_par
         cond_ortho = cond - uncond_par
         if self.negative_scale != 1:

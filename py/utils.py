@@ -35,24 +35,3 @@ class Blenum(Enum):
         if not isinstance(val, (str, cls)):
             raise TypeError("Bad input type")
         return getattr(cls, val.strip().upper()) if isinstance(val, str) else val
-
-
-# Projects out orthonormal components from the base.
-def strip_components(
-    base: torch.Tensor,
-    *args: torch.Tensor,
-    dim: int | tuple[int, ...] = -1,
-    return_sums: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
-    sums = []
-    perp = None
-    for component in args:
-        dot = (base * component).sum(dim=dim, keepdim=True)
-        if return_sums:
-            sums.append(dot)
-        if perp is None:
-            perp = component * (dot.neg() if return_sums else dot.neg_())
-        else:
-            perp -= component * dot
-    perp = perp.add_(base) if perp is not None else base
-    return (perp, sums) if return_sums else perp
