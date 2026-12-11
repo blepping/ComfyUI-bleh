@@ -1,3 +1,4 @@
+import math
 from collections.abc import Callable
 from enum import auto
 from functools import partial, partialmethod
@@ -22,7 +23,9 @@ class HyperBlend:
         dim: int = 1,
         flip: bool = False,
         roll: int = 0,
-        split_sign: bool = False,
+        split_sign: bool | None = None,
+        curvature: float = -1.0,
+        dynamic_curvature: bool = False,
         anchor_a: float | torch.Tensor | str | None = None,
         anchor_b: float | torch.Tensor | str | None = None,
         anchor_a_power: float = 1.0,
@@ -50,7 +53,20 @@ class HyperBlend:
         self.dim = dim
         self.flip = flip
         self.roll = roll
-        self.split_sign = split_sign
+        if split_sign is not None:
+            curvature = 1.0 if split_sign else -1.0
+        if dynamic_curvature:
+            if abs(curvature) < 1e-06:
+                raise ValueError(
+                    "Can't use use dynamic curvature for insignificant base curvature",
+                )
+            t_mean = (
+                self.t.mean().detach().cpu().item()
+                if isinstance(self.t, torch.Tensor)
+                else self.t
+            )
+            curvature = math.sin(math.pi * t_mean) * 2.0 + curvature
+        self.curvature = curvature
         self.a = self.tensor_in(a)
         self.b = self.tensor_in(b)
         self.kwargs = pass_kwargs(kwargs)
@@ -177,7 +193,7 @@ class HyperBlend:
         result = self.hypercomplex_class(
             tensor,
             target_dim=self.dim,
-            split_sign=self.split_sign,
+            curvature=self.curvature,
             eps=self.eps,
         )
         return (
@@ -341,27 +357,37 @@ class HyperGeometricBlend(HyperBlend):
             ref = ha.vector_tensor.roll(1, -1)
         return ha.promote(ref, move_dim=False)
 
-    def _twist_split_sign(
+    def _twist_curvature_sign(
         self,
         ha: Hypercomplex,
         hb: Hypercomplex,
         *,
         op: Callable[[Self, Hypercomplex, Hypercomplex], Hypercomplex],
-        split: bool | None = None,
+        sign: int | None = None,
+        # Overrides sign if provided.
+        curvature: float | None = None,
         **kwargs: Any,
     ) -> Hypercomplex:
-        if split is None or split == ha.split_sign:
+        orig_a = ha.curvature
+        orig_b = hb.curvature
+        if curvature is not None:
+            target_k = curvature
+        elif sign is not None:
+            mag = abs(orig_a)
+            target_k = (1.0 if mag <= 1e-8 else mag) * sign
+        else:
+            target_k = orig_a
+        if orig_a == target_k and orig_b == target_k:
             return op(self, ha, hb, **kwargs)
-        orig_split_sign = ha.split_sign
         try:
-            ha.split_sign = split
-            hb.split_sign = split
+            ha.curvature = target_k
+            hb.curvature = target_k
             result = op(self, ha, hb, **kwargs)
-            result.split_sign = orig_split_sign
+            result.curvature = orig_a
             return result
         finally:
-            ha.split_sign = orig_split_sign
-            hb.split_sign = orig_split_sign
+            ha.curvature = orig_a
+            hb.curvature = orig_b
 
     def _twist_higher_order(
         self,
@@ -489,7 +515,7 @@ class HyperGeometricBlend(HyperBlend):
         twist_vec = boosted.vector_tensor.sub_(ha.vector_tensor)
         return ha.promote(twist_vec, move_dim=False)
 
-    twist_boost = partialmethod(_twist_split_sign, op=_twist_boost, split=True)
+    twist_boost = partialmethod(_twist_curvature_sign, op=_twist_boost, sign=1)
 
     def twist_associator(self, ha: Hypercomplex, hb: Hypercomplex) -> Hypercomplex:
         if not isinstance(ha, CayleyDicksonHypercomplex) or self.a.shape[self.dim] < 8:
@@ -610,15 +636,15 @@ class HyperGeometricBlend(HyperBlend):
 
     twist_spacetime_gyroscope = partialmethod(
         _twist_higher_order,
-        op1=partial(_twist_split_sign, op=twist_reflection, split=True),
+        op1=partial(_twist_curvature_sign, op=twist_reflection, sign=1),
         op2=twist_nullspace,
         op3=twist_double_rotation,
     )
 
     twist_relativistic_thomas_precession = partialmethod(
         _twist_higher_order,
-        op1=partial(_twist_split_sign, op=twist_curvature, split=True),
-        op2=partial(_twist_split_sign, op=twist_nullspace, split=False),
+        op1=partial(_twist_curvature_sign, op=twist_curvature, sign=1),
+        op2=partial(_twist_curvature_sign, op=twist_nullspace, sign=-1),
         op3=twist_curl,
     )
 

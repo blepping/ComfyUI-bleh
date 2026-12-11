@@ -564,8 +564,8 @@ class CliffordHyperSampler(NamedTuple):
     noise_blend: float = 1.0
     noise_nullspace_mode: bool = False
     sampler_mode: str = "euler"
-    step_split_sign: bool = False
-    noise_split_sign: bool = False
+    step_curvature: float = -1.0
+    noise_curvature: float = -1.0
     multistep_holonomy_scale: float = 0.2
     multistep_angular_scale: float = 1.0
     multistep_speed_scale: float = 1.0
@@ -589,7 +589,7 @@ class CliffordHyperSampler(NamedTuple):
         return CliffordHypercomplex(
             tensor,
             target_dim=self.step_dim if for_step else self.noise_dim,
-            split_sign=self.step_split_sign if for_step else self.noise_split_sign,
+            curvature=self.step_curvature if for_step else self.noise_curvature,
             eps=eps,
         )
 

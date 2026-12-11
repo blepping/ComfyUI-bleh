@@ -9,7 +9,7 @@ from ..tensor_manipulation.util import gramschmidt_project, strip_components  # 
 
 
 class Hypercomplex(metaclass=ABCMeta):
-    split_sign: bool
+    curvature: float = -1.0
     eps: float
 
     @property

@@ -22,14 +22,14 @@ class CayleyTable(NamedTuple):
         cls,
         dim: int,
         *,
-        split_sign: bool = False,
+        curvature: float = -1.0,
         dtype: torch.dtype = torch.float32,
         indice_dtype: torch.dtype = torch.int32,
         device: str | torch.device = "cpu",
     ) -> Self:
         signs = cls.build_signs(
             dim=dim,
-            split_sign=split_sign,
+            curvature=curvature,
             dtype=dtype,
             device=device,
         )
@@ -70,7 +70,7 @@ class CayleyTable(NamedTuple):
     def build_signs(
         dim: int,
         *,
-        split_sign: bool = False,
+        curvature: float = -1.0,
         dtype: torch.dtype = torch.float32,
         device: str | torch.device = "cpu",
     ) -> torch.Tensor:
@@ -83,14 +83,20 @@ class CayleyTable(NamedTuple):
             if a.shape[-1] == 1:
                 return a * b
             h = a.shape[-1] // 2
-            add_left = split_sign and h >= 2
             a1, a2 = a[..., :h], a[..., h:]
             b1, b2 = b[..., :h], b[..., h:]
             c_b2 = torch.cat([b2[..., :1], -b2[..., 1:]], dim=-1)
             c_b1 = torch.cat([b1[..., :1], -b1[..., 1:]], dim=-1)
 
             left = _rec_mul(a1, b1)
-            left = (left.add_ if add_left else left.sub_)(_rec_mul(c_b2, a2))
+            gamma = curvature if h >= 2 or dim == 2 else -abs(curvature)
+            adjustment = _rec_mul(c_b2, a2)
+            if abs(gamma) not in (1.0, 0.0):
+                left += adjustment.mul_(gamma)
+            elif gamma == 1.0:
+                left += adjustment
+            elif gamma == -1.0:
+                left -= adjustment
             right = _rec_mul(b2, a1).add_(_rec_mul(a2, c_b1))
             return torch.cat((left, right), dim=-1)
 
@@ -115,23 +121,23 @@ class CayleyTable(NamedTuple):
         return i.unsqueeze(0) ^ i.unsqueeze(1)
 
 
-_CAYLEY_TABLES: dict[tuple[int, bool], CayleyTable] = {}
+_CAYLEY_TABLES: dict[tuple[int, float], CayleyTable] = {}
 
 
 def get_cayley_table(
     dim: int,
     *,
-    split_sign: bool = False,
+    curvature: float = -1.0,
     build_dtype: torch.dtype = torch.float32,
     build_device: str | torch.device = "cpu",
 ) -> CayleyTable:
-    key = (dim, split_sign)
+    key = (dim, curvature)
     table = _CAYLEY_TABLES.get(key)
     if table is not None:
         return table
     table = CayleyTable.build(
         dim=dim,
-        split_sign=split_sign,
+        curvature=curvature,
         device=build_device,
         dtype=build_dtype,
     )
@@ -150,7 +156,7 @@ class CayleyDicksonHypercomplex(Hypercomplex):
         *,
         target_dim: int = -1,
         move_dim: bool = True,
-        split_sign: bool = False,
+        curvature: float = -1.0,
         eps: float | None = None,
     ):
         if target_dim < 0:
@@ -165,7 +171,7 @@ class CayleyDicksonHypercomplex(Hypercomplex):
             else tensor.movedim(target_dim, -1)
         )
         self.target_dim = target_dim
-        self.split_sign = split_sign
+        self.curvature = curvature
         self.eps = get_eps(ref=tensor, eps=eps)
 
     def promote(self, tensor: torch.Tensor, *, move_dim: bool = True) -> Self:
@@ -189,7 +195,7 @@ class CayleyDicksonHypercomplex(Hypercomplex):
             target_dim=self.target_dim,
             move_dim=move_dim,
             eps=self.eps,
-            split_sign=self.split_sign,
+            curvature=self.curvature,
         )
 
     @property
@@ -227,6 +233,23 @@ class CayleyDicksonHypercomplex(Hypercomplex):
         unit = torch.zeros_like(self.vector_tensor)
         unit[..., 1] = 1.0
         return self.clone(unit)
+
+    @property
+    def cayley_table(self) -> CayleyTable:
+        return self._get_cayley_table()
+
+    def _get_cayley_table(
+        self,
+        *,
+        x: torch.Tensor | None = None,
+        size: int | None = None,
+    ) -> CayleyTable:
+        x = self._get_tensor(x)
+        size = x.shape[-1] if size is None else size
+        return get_cayley_table(dim=size, curvature=self.curvature).to(
+            device=x.device,
+            dtype=x.dtype,
+        )
 
     def embed(
         self,
@@ -280,7 +303,7 @@ class CayleyDicksonHypercomplex(Hypercomplex):
         obj = self.__new__(self.__class__)
         obj.tensor = x
         obj.target_dim = self.target_dim
-        obj.split_sign = self.split_sign
+        obj.curvature = self.curvature
         obj.original_size = self.original_size
         obj.eps = self.eps
         return obj
@@ -300,7 +323,7 @@ class CayleyDicksonHypercomplex(Hypercomplex):
         size = x.shape[-1]
         if size == 1:
             return x
-        result = x.neg()
+        result = -x
         result[..., 0] = x[..., 0]
         return result
 
@@ -308,27 +331,24 @@ class CayleyDicksonHypercomplex(Hypercomplex):
         x = self._get_tensor(x)
         size = x.shape[-1]
         sq = x.square()
-        if not self.split_sign or size <= 2:
+        if self.curvature == -1.0 or size <= 2:
             return sq.sum(dim=-1, keepdim=True)
         # In x * conj(x), basis element e_k (k >= 1) contributes -e_k^2 = -signs[k, k].
-        table = get_cayley_table(dim=size, split_sign=True).to(
-            device=x.device,
-            dtype=x.dtype,
-        )
+        table = self._get_cayley_table(x=x, size=size)
         metric = -table.permuted_signs[:, 0]
         metric[0] = 1.0
         return (sq * metric).sum(dim=-1, keepdim=True)
 
     def norm_squared(self, x: torch.Tensor | None = None) -> torch.Tensor:
         n2 = self._signed_norm_squared(x)
-        if self.split_sign:
+        if self.curvature != -1.0:
             n2 = n2.abs_()
         return n2.clamp_min_(self.eps)
 
     def inverse(self, x: torch.Tensor | None = None) -> torch.Tensor:
         x = self._get_tensor(x)
         raw_n2 = self._signed_norm_squared(x)
-        if self.split_sign:
+        if self.curvature != -1.0:
             sign = torch.where(raw_n2 >= 0, 1.0, -1.0)
             norm_squared = raw_n2.abs().clamp_min_(self.eps).mul_(sign)
         else:
@@ -346,10 +366,7 @@ class CayleyDicksonHypercomplex(Hypercomplex):
         if xsize == 1 or ysize == 1:
             return x * y
 
-        table = get_cayley_table(
-            dim=xsize,
-            split_sign=self.split_sign,
-        ).to(device=x.device, dtype=x.dtype)
+        table = self._get_cayley_table(x=x, size=xsize)
         m_y = y[..., table.indices].mul_(table.permuted_signs)
         return (x.unsqueeze(-2) @ m_y).squeeze(-2)
 
@@ -367,14 +384,11 @@ class CayleyDicksonHypercomplex(Hypercomplex):
         x = self._get_tensor(x)
         real, imag = x[..., :1], x[..., 1:]
         size = x.shape[-1]
-        if not self.split_sign or size <= 2:
+        if self.curvature == -1.0 or size <= 2:
             r_im, imag_dir = self.decompose(x)[1:]
             return real, r_im, imag_dir, torch.ones_like(real)
 
-        table = get_cayley_table(dim=size, split_sign=True).to(
-            device=x.device,
-            dtype=x.dtype,
-        )
+        table = self._get_cayley_table(x=x, size=size)
         # -e_k^2 for k >= 1: +1 if elliptic (e_k^2 == -1), -1 if hyperbolic (e_k^2 == +1)
         metric = -table.permuted_signs[1:, 0]
         q = (imag.square() * metric).sum(dim=-1, keepdim=True)
@@ -384,7 +398,7 @@ class CayleyDicksonHypercomplex(Hypercomplex):
         is_zero_imag = euc_norm < tol
         is_elliptic = q > tol
         is_hyperbolic = q < -tol
-        is_null = (~is_elliptic) & (~is_hyperbolic) & (~is_zero_imag)
+        is_null = (is_elliptic | is_hyperbolic).bitwise_or_(is_zero_imag).bitwise_not_()
 
         r_im = torch.where(
             is_elliptic | is_hyperbolic,
@@ -392,7 +406,7 @@ class CayleyDicksonHypercomplex(Hypercomplex):
             0.0,
         )
         fallback_dir = torch.zeros_like(imag)
-        fallback_dir[..., :1] = 1.0  # e_1^2 == -1 even when split_sign=True
+        fallback_dir[..., :1] = 1.0  # e_1^2 == -1 even when positive curvature
         imag_dir = torch.where(
             is_zero_imag,
             fallback_dir,
@@ -484,7 +498,7 @@ class CayleyDicksonHypercomplex(Hypercomplex):
         return torch.atan2(imag_norm, real)
 
     def with_angle(self, new_angle: torch.Tensor) -> Self:
-        if not self.split_sign or self.size <= 2:
+        if self.curvature == -1.0 or self.size <= 2:
             imag_dir = self.decompose()[-1]
             new_real = new_angle.cos()
             new_imag = imag_dir * new_angle.sin_()
@@ -514,7 +528,7 @@ class CayleyDicksonHypercomplex(Hypercomplex):
     ) -> torch.Tensor:
         if "op_" in kwargs:
             kwargs["op"] = kwargs.pop("op_")
-        if not self.split_sign or self._get_tensor(x).shape[-1] <= 2:
+        if self.curvature == -1.0 or self._get_tensor(x).shape[-1] <= 2:
             real, imag_norm, imag_dir = self.decompose(x)
             w = op(torch.complex(real, imag_norm), *args, **kwargs)
             return torch.cat((w.real, imag_dir.mul_(w.imag)), dim=-1)
@@ -552,7 +566,7 @@ class CayleyDicksonHypercomplex(Hypercomplex):
         if isinstance(y, (float, int)):
             is_nonneg_int = float(y).is_integer() and y >= 0
             if (
-                not self.split_sign
+                self.curvature == -1.0
                 or self._get_tensor(x).shape[-1] <= 2
                 or is_nonneg_int
             ):
@@ -605,12 +619,9 @@ class CayleyDicksonHypercomplex(Hypercomplex):
         return (self * other - other * self) * 0.5
 
     def dot(self, other: Self) -> torch.Tensor:
-        if not self.split_sign or self.size <= 2:
+        if self.curvature == -1.0 or self.size <= 2:
             return (self.tensor * other.tensor).sum(dim=-1, keepdim=True)
-        table = get_cayley_table(dim=self.size, split_sign=True).to(
-            device=self.device,
-            dtype=self.dtype,
-        )
+        table = self.cayley_table
         metric = -table.permuted_signs[:, 0]
         metric[0] = 1.0
         return (self.tensor * other.tensor).mul_(metric).sum(dim=-1, keepdim=True)
@@ -645,10 +656,7 @@ class CayleyDicksonHypercomplex(Hypercomplex):
             )
             raise ValueError(errstr)
 
-        table = get_cayley_table(dim=d, split_sign=self.split_sign).to(
-            device=a.device,
-            dtype=a.dtype,
-        )
+        table = self._get_cayley_table(x=a, size=d)
         # Expand A into block left-multiplication matrix (..., M*D, K*D) and contract via 1 BLAS call
         l_a = a[..., table.indices] * table.left_signs
         l_a = l_a.movedim(-3, -2).reshape(*a.shape[:-3], m * d, k * d)

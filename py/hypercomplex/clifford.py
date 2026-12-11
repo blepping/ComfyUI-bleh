@@ -14,11 +14,12 @@ if TYPE_CHECKING:
 
 _DEFAULT_COPLANAR_THRESHOLD = 0.99998
 _DEFAULT_EPS = 1e-06
+_CURVATURE_ZERO_TOL = 1e-08
 
 
 class CliffordVector(NamedTuple):
     vector: torch.Tensor
-    split_sign: bool = False
+    curvature: float = -1.0
     eps: float = _DEFAULT_EPS
     coplanar_threshold: float = _DEFAULT_COPLANAR_THRESHOLD
 
@@ -84,7 +85,7 @@ class CliffordVector(NamedTuple):
     def new_rotor(self, **kwargs: Any) -> CliffordRotor:
         kwargs = {
             "eps": self.eps,
-            "split_sign": self.split_sign,
+            "curvature": self.curvature,
             "coplanar_threshold": self.coplanar_threshold,
         } | kwargs
         return CliffordRotor(**kwargs)
@@ -164,19 +165,25 @@ class CliffordVector(NamedTuple):
         if u is None or v is None:
             return self._replace(vector=a * s)
 
-        r2 = (
-            s.square().sub_(beta.square())
-            if self.split_sign
-            else s.square().add_(beta.square())
+        kappa = self.curvature
+
+        scale = s.abs()
+        scale = torch.maximum(scale, beta.abs(), out=scale).clamp_min_(self.eps)
+        r = (
+            (s / scale)
+            .square_()
+            .sub_((beta / scale).square_().mul_(kappa))
+            .abs_()
+            .sqrt_()
+            .mul_(scale)
+            .clamp_min_(self.eps)
         )
-        r = r2.abs().sqrt().clamp_min(self.eps)
 
         sums = []
         a_perp = strip_components(a, u, v, sums=sums, dim=-1)
         a_u, a_v = sums
-        rot_u = s * a_u
-        rot_u = (rot_u.add_ if self.split_sign else rot_u.sub_)(beta * a_v)
         rot_v = (s * a_v).add_(beta * a_u)
+        rot_u = (s * a_u).add_(beta * a_v.mul_(kappa))
 
         vec_out = (u * rot_u).add_(v * rot_v).add_(a_perp * r)
         return self._replace(vector=vec_out)
@@ -274,7 +281,7 @@ class CliffordVector(NamedTuple):
 class CliffordRotor(NamedTuple):
     scalar: torch.Tensor
     bivector_val: torch.Tensor
-    split_sign: bool = False
+    curvature: float = -1.0
     blade_u: torch.Tensor | None = None
     blade_v: torch.Tensor | None = None
     eps: float = _DEFAULT_EPS
@@ -325,17 +332,15 @@ class CliffordRotor(NamedTuple):
         )
 
     def norm_squared(self) -> torch.Tensor:
-        total = self.scalar.square()
-        bv_squared = self.bivector_val.square()
-        total = (
-            total.sub_(bv_squared).abs_() if self.split_sign else total.add_(bv_squared)
+        total = self.scalar.square().sub_(
+            self.bivector_val.square().mul_(self.curvature),
         )
-        return total.clamp_min_(self.eps)
+        return total.abs_().clamp_min_(self.eps)
 
     def new_vector(self, **kwargs: Any) -> CliffordVector:
         kwargs = {
             "eps": self.eps,
-            "split_sign": self.split_sign,
+            "curvature": self.curvature,
             "coplanar_threshold": self.coplanar_threshold,
         } | kwargs
         return CliffordVector(**kwargs)
@@ -344,14 +349,11 @@ class CliffordRotor(NamedTuple):
         return self._replace(bivector_val=self.bivector_val.neg())
 
     def __invert__(self) -> Self:
-        s2 = self.scalar.square()
-        b2 = self.bivector_val.square()
-        if self.split_sign:
-            raw_n2 = s2 - b2
-            sign = torch.where(raw_n2 >= 0, 1.0, -1.0)
-            n2 = raw_n2.abs().clamp_min_(self.eps).mul_(sign)
-        else:
-            n2 = s2.add_(b2).clamp_min_(self.eps)
+        raw_n2 = self.scalar.square().sub_(
+            self.bivector_val.square().mul_(self.curvature),
+        )
+        sign = torch.where(raw_n2 >= 0, 1.0, -1.0)
+        n2 = raw_n2.abs().clamp_min_(self.eps).mul_(sign)
         new_scalar = self.scalar / n2
         new_bv = self.bivector_val / n2.neg_()
         return self._replace(scalar=new_scalar, bivector_val=new_bv)
@@ -515,22 +517,24 @@ class CliffordRotor(NamedTuple):
         if u is None or v is None:
             return self.new_vector(vector=b * s)
 
-        r2 = (
-            s.square().sub_(beta.square())
-            if self.split_sign
-            else s.square().add_(beta.square())
+        kappa = self.curvature
+        scale = s.abs()
+        scale = torch.maximum(scale, beta.abs(), out=scale).clamp_min_(self.eps)
+        r = (
+            (s / scale)
+            .square_()
+            .sub_((beta / scale).square_().mul_(kappa))
+            .abs_()
+            .sqrt_()
+            .mul_(scale)
+            .clamp_min_(self.eps)
         )
-        r = r2.abs().sqrt_().clamp_min_(self.eps)
 
         sums = []
         b_perp = strip_components(b, u, v, sums=sums, dim=-1)
         b_u, b_v = sums
-        if self.split_sign:
-            rot_u = (s * b_u).sub_(beta * b_v)
-            rot_v = (s * b_v).sub_(beta * b_u)
-        else:
-            rot_u = (s * b_u).add_(beta * b_v)
-            rot_v = (s * b_v).sub_(beta * b_u)
+        rot_v = (s * b_v).sub_(beta * b_u)
+        rot_u = (s * b_u).sub_(beta * b_v.mul_(kappa))
 
         vec_out = (u * rot_u).add_(v * rot_v).add_(b_perp * r)
         return self.new_vector(vector=vec_out)
@@ -564,10 +568,7 @@ class CliffordRotor(NamedTuple):
             is_coplanar = plane_det.abs() > self.coplanar_threshold
 
             b2_aligned = b2 * plane_det.sign()
-            coplanar_s = s1 * s2
-            coplanar_s = (coplanar_s.add_ if self.split_sign else coplanar_s.sub_)(
-                b1 * b2_aligned,
-            )
+            coplanar_s = (s1 * s2).add_(b1 * b2_aligned * self.curvature)
             coplanar_b = (s1 * b2_aligned).add_(b1 * s2)
 
             if is_coplanar.all():
@@ -585,10 +586,7 @@ class CliffordRotor(NamedTuple):
             w2=s1 * b2,
             w_comm=b1 * b2,
         )
-        non_coplanar_s = s1 * s2
-        non_coplanar_s = (
-            non_coplanar_s.add_ if self.split_sign else non_coplanar_s.sub_
-        )(b1 * b2 * det_m)
+        non_coplanar_s = (s1 * s2).add_(b1 * b2 * det_m * self.curvature)
 
         if not use_coplanar_fastpath:
             return self._replace(
@@ -618,33 +616,30 @@ class CliffordRotor(NamedTuple):
     def __neg__(self) -> Self:
         return self._replace(scalar=-self.scalar, bivector_val=-self.bivector_val)
 
-    def _pow_split_sign(self, t: float | torch.Tensor) -> Self:
-        # Split-complex power:
-        # When strictly inside the positive timelike sector (s > |beta|),
-        # idempotent eigenvalues lam_± = s ± beta > 0 give exact z^t with z^1 == z.
+    def _pow_hyperbolic(self, t: float | torch.Tensor) -> Self:
         if isinstance(t, (int, float)) and float(t).is_integer() and t >= 0:
-            return self.apply_split_sign(torch.pow, t)
-        s, beta = self.scalar, self.bivector_val
-        lam_p = s + beta
-        lam_m = s - beta
-        is_timelike_pos = lam_p > self.eps
-        is_timelike_pos &= lam_m > self.eps
+            return self.apply(torch.pow, t)
+
+        omega = math.sqrt(self.curvature)
+        s = self.scalar
+        b_scaled = self.bivector_val if omega == 1.0 else self.bivector_val * omega
+        lam_p = s + b_scaled
+        lam_m = s - b_scaled
+        is_timelike_pos = (lam_p > self.eps).bitwise_and_(lam_m > self.eps)
 
         safe_lp = lam_p.clamp_min(self.eps)
         safe_lm = lam_m.clamp_min(self.eps)
         lp_t, lm_t = safe_lp**t, safe_lm**t
         timelike_s = (lp_t + lm_t).mul_(0.5)
-        timelike_b = lp_t.sub_(lm_t).mul_(0.5)
+        timelike_b = lp_t.sub_(lm_t).mul_(0.5 / omega)
 
         if is_timelike_pos.all():
             return self._replace(scalar=timelike_s, bivector_val=timelike_b)
 
-        # Smooth fallback outside the positive timelike sector (e.g. ~a * b at >= 45 deg)
-        theta = torch.atan2(beta, s).mul_(t)
-        r = s.square().add_(beta.square()).sqrt_().clamp_min_(self.eps)
-        new_r = r.pow_(t)
-        fallback_s = theta.cos().mul_(new_r)
-        fallback_b = theta.sin_().mul_(new_r)
+        theta = torch.atan2(b_scaled, s).mul_(t)
+        r = s.square().add_(b_scaled.square()).sqrt_().clamp_min_(self.eps).pow_(t)
+        fallback_s = theta.cos().mul_(r)
+        fallback_b = theta.sin_().mul_(r / omega)
 
         return self._replace(
             scalar=torch.where(is_timelike_pos, timelike_s, fallback_s),
@@ -652,84 +647,130 @@ class CliffordRotor(NamedTuple):
         )
 
     def _pow_rotor(self, other: Self) -> Self:
-        if not self.split_sign:
+        kappa = self.curvature
+        if kappa <= _CURVATURE_ZERO_TOL:
             return (self.apply(torch.log) * other).apply(torch.exp)
 
-        s, b = self.scalar, self.bivector_val
-        is_timelike_pos = s + b > self.eps
-        is_timelike_pos &= s - b > self.eps
+        omega = math.sqrt(kappa)
+        s = self.scalar
+        b_scaled = self.bivector_val if omega == 1.0 else self.bivector_val * omega
+        is_timelike_pos = (s + b_scaled > self.eps).bitwise_and_(
+            s - b_scaled > self.eps,
+        )
         if is_timelike_pos.all():
             return (self.apply(torch.log) * other).apply(torch.exp)
 
-        # Avoid NaNs in log(s ± b) before torch.where by using a safe copy for the split branch
         safe_self = self._replace(
             scalar=s.masked_fill(is_timelike_pos, 1.0),
-            bivector_val=b.masked_fill(is_timelike_pos, 0.0),
+            bivector_val=self.bivector_val.masked_fill(is_timelike_pos, 0.0),
         )
-        log_split = safe_self.apply(torch.log)
-        log_fallback = self.apply(torch.log, split_sign_aware=False)
+        log_hyp = safe_self.apply(torch.log)
+        log_fb = self.apply(torch.log, curvature_aware=False)
         log_r = self._replace(
-            scalar=torch.where(is_timelike_pos, log_split.scalar, log_fallback.scalar),
+            scalar=torch.where(is_timelike_pos, log_hyp.scalar, log_fb.scalar),
             bivector_val=torch.where(
                 is_timelike_pos,
-                log_split.bivector_val,
-                log_fallback.bivector_val,
+                log_hyp.bivector_val,
+                log_fb.bivector_val,
             ),
         )
         return (log_r * other).apply(torch.exp)
 
-    def __pow__(self, t: float | torch.Tensor | Self) -> Self:
+    def __pow__(self, t: float | torch.Tensor | Self) -> Self:  # noqa: PLR0911
         if isinstance(t, (int, float)) and t == 1.0:
             return self
         if isinstance(t, self.__class__):
             return self._pow_rotor(t)
-        if self.split_sign:
-            return self._pow_split_sign(t)
 
-        s, beta = self.scalar, self.bivector_val
-        theta = torch.atan2(beta, s)
-        new_theta = theta * t
-        r = s.square().add_(beta.square()).sqrt_().clamp_min_(self.eps)
-        new_r = r.pow(t)
+        kappa = self.curvature
+        if kappa > _CURVATURE_ZERO_TOL:
+            return self._pow_hyperbolic(t)
+        if abs(kappa) <= _CURVATURE_ZERO_TOL:
+            if isinstance(t, (int, float)) and float(t).is_integer() and t >= 0:
+                return self.apply(torch.pow, t)
+            s, beta = self.scalar, self.bivector_val
+            is_pos = s > self.eps
+            safe_s = s.clamp_min(self.eps)
+            dual_s = safe_s.pow(t)
+            dual_b = beta * (t * safe_s.pow(t - 1.0))
+            if is_pos.all():
+                return self._replace(scalar=dual_s, bivector_val=dual_b)
+            theta = torch.atan2(beta, s).mul_(t)
+            r = s.square().add_(beta.square()).sqrt_().clamp_min_(self.eps).pow_(t)
+            return self._replace(
+                scalar=torch.where(is_pos, dual_s, theta.cos().mul_(r)),
+                bivector_val=torch.where(is_pos, dual_b, theta.sin_().mul_(r)),
+            )
+
+        omega = math.sqrt(-kappa)
+        s = self.scalar
+        b_scaled = self.bivector_val if omega == 1.0 else self.bivector_val * omega
+        new_theta = torch.atan2(b_scaled, s).mul_(t)
+        new_r = s.square().add_(b_scaled.square()).sqrt_().clamp_min_(self.eps).pow_(t)
         return self._replace(
             scalar=new_theta.cos().mul_(new_r),
-            bivector_val=new_theta.sin_().mul_(new_r),
+            bivector_val=new_theta.sin_().mul_(new_r / omega),
         )
 
-    def apply_split_sign(
+    def apply_hyperbolic(
         self,
         op: Callable[..., torch.Tensor],
         *args: Any,
+        omega: float = 1.0,
         **kwargs: Any,
     ) -> Self:
-        lam = torch.stack(
-            (self.scalar + self.bivector_val, self.scalar - self.bivector_val),
-            dim=0,
-        )
+        b = self.bivector_val if omega == 1.0 else self.bivector_val * omega
+        lam = torch.stack((self.scalar + b, self.scalar - b), dim=0)
         out = op(lam, *args, **kwargs)
         fp, fm = out[0], out[1]
         new_scalar = (fp + fm).mul_(0.5)
-        new_bv = fp.sub_(fm).mul_(0.5)
+        new_bv = fp.sub_(fm).mul_(0.5 / omega)
         return self._replace(scalar=new_scalar, bivector_val=new_bv)
 
     def apply(
         self,
         op: Callable[..., torch.Tensor],
         *args: Any,
-        split_sign_aware: bool = True,
+        curvature_aware: bool = True,
         **kwargs: Any,
     ) -> Self:
-        if self.split_sign and split_sign_aware:
-            return self.apply_split_sign(op, *args, **kwargs)
-        z = torch.complex(self.scalar, self.bivector_val)
+        kappa = self.curvature if curvature_aware else -1.0
+        if abs(kappa) <= _CURVATURE_ZERO_TOL:
+            # Parabolic / dual numbers: f(s + b*B) = f(s) + f'(s)*b*B
+            h = max(self.eps, 1e-4)
+            w = op(
+                torch.complex(self.scalar, torch.full_like(self.scalar, h)),
+                *args,
+                **kwargs,
+            )
+            return self._replace(
+                scalar=w.real,
+                bivector_val=self.bivector_val * (w.imag / h),
+            )
+        if kappa > 0.0:
+            return self.apply_hyperbolic(
+                op,
+                *args,
+                omega=math.sqrt(kappa),
+                **kwargs,
+            )
+        omega = math.sqrt(-kappa)
+        b = self.bivector_val if omega == 1.0 else self.bivector_val * omega
+        z = torch.complex(self.scalar, b)
         w = op(z, *args, **kwargs)
-        return self._replace(scalar=w.real, bivector_val=w.imag)
+        new_bv = w.imag if omega == 1.0 else w.imag / omega
+        return self._replace(scalar=w.real, bivector_val=new_bv)
 
     def angle(self) -> torch.Tensor:
+        if self.curvature < -_CURVATURE_ZERO_TOL:
+            omega = math.sqrt(-self.curvature)
+            if omega != 1.0:
+                return torch.atan2(self.bivector_val * omega, self.scalar).div_(omega)
         return torch.atan2(self.bivector_val, self.scalar)
 
-    def _hyperbolic_rapidity(self) -> torch.Tensor:
-        s, b = self.scalar, self.bivector_val
+    def _hyperbolic_rapidity(self, omega: float = 1.0) -> torch.Tensor:
+        s = self.scalar
+        b = self.bivector_val if omega == 1.0 else self.bivector_val * omega
         abs_s, abs_b = s.abs(), b.abs()
         safe_s = torch.where(abs_s > self.eps, s, self.eps)
         safe_b = torch.where(abs_b > self.eps, b, self.eps)
@@ -760,25 +801,40 @@ class CliffordRotor(NamedTuple):
             return self
 
         s, b = self.scalar, self.bivector_val
-        if self.split_sign:
-            phi = self._hyperbolic_rapidity()
+        kappa = self.curvature
+        if abs(kappa) <= _CURVATURE_ZERO_TOL:
+            safe_s = torch.where(s.abs() > self.eps, s, self.eps)
+            slope = b / safe_s
+            delta = slope.mean(dim=dim, keepdim=True).mul_(-strength)
+            return self._replace(scalar=s, bivector_val=b + s * delta)
+
+        if kappa > 0.0:
+            omega = math.sqrt(kappa)
+            b_scaled = b if omega == 1.0 else b * omega
+            phi = self._hyperbolic_rapidity(omega)
             delta = phi.mean(dim=dim, keepdim=True).mul_(-strength)
             c = delta.cosh()
             sh = delta.sinh_()
-            new_scalar = (s * c).add_(b * sh)
-            new_bv = (b * c).add_(s * sh)
-            return self._replace(scalar=new_scalar, bivector_val=new_bv)
+            new_scalar = (s * c).add_(b_scaled * sh)
+            new_b_scaled = (b_scaled * c).add_(s * sh)
+            return self._replace(
+                scalar=new_scalar,
+                bivector_val=new_b_scaled if omega == 1.0 else new_b_scaled / omega,
+            )
+
+        omega = math.sqrt(-kappa)
+        b_scaled = b if omega == 1.0 else b * omega
         mean_s = s.mean(dim=dim, keepdim=True)
-        mean_b = b.mean(dim=dim, keepdim=True)
-        theta = torch.atan2(b, s)
+        mean_b = b_scaled.mean(dim=dim, keepdim=True)
+        theta = torch.atan2(b_scaled, s)
         mean_theta = torch.atan2(mean_b, mean_s)
         if strength != 1.0:
             mean_theta = mean_theta * strength
         new_theta = theta - mean_theta
-        r = b.square().add_(s.square()).sqrt_().clamp_min_(self.eps)
+        r = b_scaled.square().add_(s.square()).sqrt_().clamp_min_(self.eps)
         return self._replace(
             scalar=r * new_theta.cos(),
-            bivector_val=r * new_theta.sin(),
+            bivector_val=(r * new_theta.sin()) / omega,
         )
 
     def normalize_std(
@@ -795,8 +851,24 @@ class CliffordRotor(NamedTuple):
             return self
 
         s, b = self.scalar, self.bivector_val
-        if self.split_sign:
-            delta_phi = self._hyperbolic_rapidity()
+        kappa = self.curvature
+        if abs(kappa) <= _CURVATURE_ZERO_TOL:
+            safe_s = torch.where(s.abs() > self.eps, s, self.eps)
+            slope = b / safe_s
+            delta_slope = slope - slope.mean(dim=dim, keepdim=True)
+            slope_std = (
+                delta_slope.square()
+                .mean(dim=dim, keepdim=True)
+                .sqrt_()
+                .clamp_min_(self.eps)
+            )
+            shift = delta_slope.mul_(slope_std.pow_(-strength).sub_(1.0))
+            return self._replace(scalar=s, bivector_val=b + s * shift)
+
+        if kappa > 0.0:
+            omega = math.sqrt(kappa)
+            b_scaled = b if omega == 1.0 else b * omega
+            delta_phi = self._hyperbolic_rapidity(omega)
             delta_phi -= delta_phi.mean(dim=dim, keepdim=True)
             ang_std = (
                 delta_phi.square()
@@ -807,24 +879,31 @@ class CliffordRotor(NamedTuple):
             shift = delta_phi.mul_(ang_std.pow_(-strength).sub_(1.0))
             c = shift.cosh()
             sh = shift.sinh_()
-            new_scalar = (s * c).add_(b * sh)
-            new_bv = (b * c).add_(s * sh)
-            return self._replace(scalar=new_scalar, bivector_val=new_bv)
+            new_scalar = (s * c).add_(b_scaled * sh)
+            new_b_scaled = (b_scaled * c).add_(s * sh)
+            return self._replace(
+                scalar=new_scalar,
+                bivector_val=new_b_scaled if omega == 1.0 else new_b_scaled / omega,
+            )
 
+        omega = math.sqrt(-kappa)
+        b_scaled = b if omega == 1.0 else b * omega
         mean_s = s.mean(dim=dim, keepdim=True)
-        mean_b = b.mean(dim=dim, keepdim=True)
-
-        theta = torch.atan2(b, s)
+        mean_b = b_scaled.mean(dim=dim, keepdim=True)
+        theta = torch.atan2(b_scaled, s)
         mean_theta = torch.atan2(mean_b, mean_s)
         delta_theta = (theta - mean_theta + torch.pi) % (2.0 * torch.pi) - torch.pi
-        ang_var = delta_theta.square().mean(dim=dim, keepdim=True)
-        ang_std = ang_var.sqrt_().clamp_min_(self.eps)
-        scale = ang_std.pow_(-strength)
-        new_theta = mean_theta + delta_theta * scale
-        r = b.square().add_(s.square()).sqrt_().clamp_min_(self.eps)
+        ang_std = (
+            delta_theta.square()
+            .mean(dim=dim, keepdim=True)
+            .sqrt_()
+            .clamp_min_(self.eps)
+        )
+        new_theta = mean_theta + delta_theta * ang_std.pow_(-strength)
+        r = b_scaled.square().add_(s.square()).sqrt_().clamp_min_(self.eps)
         return self._replace(
             scalar=r * new_theta.cos(),
-            bivector_val=r * new_theta.sin(),
+            bivector_val=(r * new_theta.sin()) / omega,
         )
 
 
@@ -874,7 +953,7 @@ class CliffordHypercomplex(Hypercomplex):
         *,
         target_dim: int = -1,
         move_dim: bool = True,
-        split_sign: bool = False,
+        curvature: float = -1.0,
         eps: float | None = None,
     ):
         if target_dim < 0:
@@ -888,7 +967,7 @@ class CliffordHypercomplex(Hypercomplex):
             if target_dim == tensor.ndim - 1 or not move_dim
             else tensor.movedim(target_dim, -1)
         )
-        self.storage = CliffordVector(v, eps=self.eps, split_sign=split_sign)
+        self.storage = CliffordVector(v, eps=self.eps, curvature=curvature)
 
     @property
     def is_rotor(self) -> bool:
@@ -918,12 +997,12 @@ class CliffordHypercomplex(Hypercomplex):
         return self._from_storage(self.storage.imag_unit)
 
     @property
-    def split_sign(self) -> bool:
-        return self.storage.split_sign
+    def curvature(self) -> float:
+        return self.storage.curvature
 
-    @split_sign.setter
-    def split_sign(self, value: bool) -> None:
-        self.storage = self.storage._replace(split_sign=value)
+    @curvature.setter
+    def curvature(self, value: float) -> None:
+        self.storage = self.storage._replace(curvature=value)
 
     def promote(self, tensor: torch.Tensor, *, move_dim: bool = True) -> Self:
         if self.is_rotor:
@@ -948,14 +1027,13 @@ class CliffordHypercomplex(Hypercomplex):
             target_dim=self.target_dim,
             move_dim=move_dim,
             eps=self.eps,
-            split_sign=self.split_sign,
+            curvature=self.curvature,
         )
 
     @classmethod
     def _build(
         cls,
         *,
-        split_sign: bool,
         target_dim: int,
         eps: float,
         storage: CliffordStorage | None = None,
@@ -965,6 +1043,7 @@ class CliffordHypercomplex(Hypercomplex):
         blade_u: torch.Tensor | None = None,
         blade_v: torch.Tensor | None = None,
         is_rotor: bool | None = None,
+        curvature: float = -1.0,
     ) -> Self:
         obj = cls.__new__(cls)
         obj.target_dim = target_dim
@@ -975,7 +1054,7 @@ class CliffordHypercomplex(Hypercomplex):
         if not is_rotor:
             if vector is None:
                 raise ValueError("vector must be set when building a vector")
-            obj.storage = CliffordVector(vector, eps=eps, split_sign=split_sign)
+            obj.storage = CliffordVector(vector, eps=eps, curvature=curvature)
             return obj
         if scalar is None or bivector_val is None:
             raise ValueError(
@@ -987,7 +1066,7 @@ class CliffordHypercomplex(Hypercomplex):
             blade_u=blade_u,
             blade_v=blade_v,
             eps=eps,
-            split_sign=split_sign,
+            curvature=curvature,
         )
         return obj
 
@@ -1006,7 +1085,7 @@ class CliffordHypercomplex(Hypercomplex):
             self._build,
             eps=self.eps,
             target_dim=self.target_dim,
-            split_sign=self.split_sign,
+            curvature=self.curvature,
         )
         if storage is not None:
             return builder(storage=storage)
@@ -1130,7 +1209,7 @@ class CliffordHypercomplex(Hypercomplex):
             other = self.__class__(
                 other,
                 target_dim=self.target_dim,
-                split_sign=self.split_sign,
+                curvature=self.curvature,
                 eps=self.eps,
             )
         elif self.is_rotor != other.is_rotor:
@@ -1160,7 +1239,7 @@ class CliffordHypercomplex(Hypercomplex):
             other = self.__class__(
                 other,
                 target_dim=self.target_dim,
-                split_sign=self.split_sign,
+                curvature=self.curvature,
                 eps=self.eps,
             ).storage
         else:
@@ -1202,7 +1281,7 @@ class CliffordHypercomplex(Hypercomplex):
             other = self.__class__(
                 other,
                 target_dim=self.target_dim,
-                split_sign=self.split_sign,
+                curvature=self.curvature,
                 eps=self.eps,
             )
         return self * ~other
@@ -1224,7 +1303,7 @@ class CliffordHypercomplex(Hypercomplex):
             other = self.__class__(
                 other,
                 target_dim=self.target_dim,
-                split_sign=self.split_sign,
+                curvature=self.curvature,
                 eps=self.eps,
             )
         return (self.vector_tensor * other.vector_tensor).sum(dim=-1, keepdim=True)
@@ -1263,7 +1342,7 @@ class CliffordHypercomplex(Hypercomplex):
             other = self.__class__(
                 other,
                 target_dim=self.target_dim,
-                split_sign=self.split_sign,
+                curvature=self.curvature,
                 eps=self.eps,
             )
 
@@ -1354,15 +1433,26 @@ class CliffordHypercomplex(Hypercomplex):
         return self.storage.angle()
 
     def with_angle(self, new_angle: torch.Tensor) -> Self:
-        # Reconstructs the rotor with a new angle, preserving the rotation plane.
         st = self.storage
         if not isinstance(st, CliffordRotor):
             raise TypeError(
                 "with_angle is only defined for Rotors / relative differences.",
             )
 
-        new_scalar = new_angle.cosh() if self.split_sign else new_angle.cos()
-        new_beta = new_angle.sinh() if self.split_sign else new_angle.sin()
+        kappa = self.storage.curvature
+        if abs(kappa) <= _CURVATURE_ZERO_TOL:
+            new_scalar = torch.ones_like(new_angle)
+            new_beta = new_angle
+        elif kappa > 0.0:
+            omega = math.sqrt(kappa)
+            scaled = new_angle if omega == 1.0 else new_angle * omega
+            new_scalar = scaled.cosh()
+            new_beta = scaled.sinh() if omega == 1.0 else scaled.sinh() / omega
+        else:
+            omega = math.sqrt(-kappa)
+            scaled = new_angle if omega == 1.0 else new_angle * omega
+            new_scalar = scaled.cos()
+            new_beta = scaled.sin() if omega == 1.0 else scaled.sin() / omega
 
         return self._from_storage(st._replace(scalar=new_scalar, bivector_val=new_beta))
 
