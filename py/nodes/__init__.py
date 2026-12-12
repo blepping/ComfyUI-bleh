@@ -46,6 +46,7 @@ NODE_CLASS_MAPPINGS = {
     "BlehFixGuiderPreviewing": misc.BlehFixGuiderPreviewing,
     "BlehBlendConditioning": misc.BlehBlendConditioning,
     "BlehContrastiveOrthoCFG": misc.BlehContrastiveOrthoCFG,
+    "BlehHyperSampler": samplers.BlehHyperSampler,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {

@@ -6,25 +6,27 @@ from io import BytesIO
 from time import time
 from typing import TYPE_CHECKING, Any
 
+import torch
+from PIL import Image
+from tqdm import tqdm
+
 import comfy.utils as comfy_utils
 import folder_paths
 import latent_preview
-import torch
 from comfy import latent_formats
 from comfy.cli_args import LatentPreviewMethod
 from comfy.cli_args import args as comfy_args
 from comfy.model_management import device_supports_non_blocking, vae_dtype
 from comfy.taesd.taesd import TAESD
-from PIL import Image
-from tqdm import tqdm
 
-from .. import settings  # noqa: TID252
+from .. import settings
 from . import last_preview
 from .base import AMBIGUOUS_VIDEO_FORMATS, VIDEO_FORMATS, VideoModelInfo
 from .tae_vid import TAEVid
 
 if TYPE_CHECKING:
     import numpy as np
+
     from comfy import latent_formats
 
 
@@ -43,6 +45,7 @@ AUDIO_LATENT_FORMAT_NAMES = frozenset(
     (
         "aceaudio",
         "aceaudio15",
+        "acemusicflash",
         "minimaxmusic3",
         "stableaudio1",
         "stableaudio3",
